@@ -1,0 +1,3 @@
+/fs2/home/jiangh/software/miniconda3/envs/pyscf/lib/python3.12/site-packages/pyscf/dft/libxc.py:771: UserWarning: Since PySCF-2.3, B3LYP (and B3P86) are changed to the VWN-RPA variant, corresponding to the original definition by Stephens et al. (issue 1480) and the same as the B3LYP functional in Gaussian. To restore the VWN5 definition, you can put the setting "B3LYP_WITH_VWN5 = True" in pyscf_conf.py
+  warnings.warn('Since PySCF-2.3, B3LYP (and B3P86) are changed to the VWN-RPA variant, '
+<class 'src.SCEI3.AIMP_RHF'> does not have attributes  mol2_lists dm2_list with_pc2 pcparams nsur dme2_list orthoreg_param

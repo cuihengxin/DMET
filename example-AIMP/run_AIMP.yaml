@@ -1,0 +1,14 @@
+# python ../run_AIMP.py run_AIMP.yaml
+# 每个目录放 input.yaml 和已有模型，或放 input.yaml、input_file.yaml 和晶体结构
+workdir: ./run_Y_Al_O
+scei:
+  Y: SCEI/01/01Y
+  Al: SCEI/01/02Al
+  O: SCEI/01/03O
+cluster: 02_all_elec
+
+# SCEI convergence
+max_cycle: 30
+mo_tol: 1.0e-5
+energy_tol: 1.0e-6
+rdm_tol: 1.0e-5

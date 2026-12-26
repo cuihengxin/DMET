@@ -1,0 +1,2 @@
+/var/spool/slurmd/job10517/slurm_script: line 19: activate: No such file or directory
+slurmstepd: error: *** JOB 10517 ON amd-cpu CANCELLED AT 2026-01-26T21:02:37 ***
