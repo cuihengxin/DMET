@@ -21,8 +21,8 @@ formal_charges = {
     "Re": -4.0, "Os": -4.0, "Ir": -4.0, "Y": 3.0, 
     "N": -3.0, "Si": 4.0, "Ce":3.0,
     "Ni": 4.0,
-    "Co": 4.0 
-
+    "Co": 4.0, 
+    "Lu": 3.0
 }
 
 def get_exact_potential(poscarfile, frac_sites):

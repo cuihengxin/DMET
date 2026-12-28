@@ -146,7 +146,9 @@ def aimp_calc(CLUS_MOL, scfdict, interpolation=False):
     # checkpoint file for TDA method
     try: MF.chkfile = workdir + inputdict['chkfile']
     except KeyError: pass
-
+    MF.max_cycle = 50
+    MF.level_shift = 1.5
+    MF = MF.newton()
     if socdict:
         if os.path.exists(MF.chkfile):
             print("Load from chk file.")
@@ -163,7 +165,9 @@ def aimp_calc(CLUS_MOL, scfdict, interpolation=False):
         print("Ready for MF.kernel().")
         MF.kernel()
     if interpolation: gs_energy_lst.append(MF.e_tot)
-
+    dm1 =  MF.make_rdm1()
+    MF = MF.undo_soscf()
+    MF.kernel(dm0 = dm1)
     if 'TD' in scftype: # Do time-dependent calculation using Tam-dancoff approx
         MF = TDA(MF)
         try: 
