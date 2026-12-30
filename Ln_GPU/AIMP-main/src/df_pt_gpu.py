@@ -6,6 +6,29 @@ import os
 import numpy as np
 
 
+def _available(cp):
+    pool = cp.get_default_memory_pool()
+    free = cp.cuda.runtime.memGetInfo()[0] + pool.free_bytes()
+    if pool.get_limit():
+        free = min(free, pool.get_limit() - pool.used_bytes())
+    return free
+
+
+def _pacv_panels(active, factors, n, a, c, v):
+    """Form only a panel of (pa|cv) on device when the output exceeds VRAM."""
+    import cupy as cp
+    out = np.empty((n*a, c*v))
+    step = max(1, min(256, _available(cp)//(32*(len(active)+c*v))))
+    for i in range(0, n*a, step):
+        x = cp.asarray(active[:, i:i+step])
+        if isinstance(factors, cp.ndarray):
+            (x.T @ factors).get(out=out[i:i+step])
+        else:
+            for j in range(0, c*v, 4096):
+                out[i:i+step, j:j+4096] = (x.T @ cp.asarray(factors[:, j:j+4096])).get()
+    return out.reshape(n, a, c, v)
+
+
 def _stream_core(mc, factors, tile):
     """Contract (ir|js) immediately, using pair symmetry i,j <-> j,i."""
     import cupy as cp
@@ -85,11 +108,12 @@ def _build_eris(mc, mo, device, batch_limit):
     budgets = []
     for card in devices:
         with cp.cuda.Device(card):
-            budgets.append(int(cp.cuda.runtime.memGetInfo()[0] * .85))
+            budgets.append(int(_available(cp) * .85))
     budget = min(budgets)
     workspace = max(n, len(mo))**2 * 64
     required = 8 * sum(int(np.prod(shape)) for shape in shapes.values())
     factors = None
+    split_pacv = False
     # The full GEMM also creates a temporary as large as the accumulator.
     if required + max(block * workspace, 8*(c*v)**2 + 24*max(n,len(mo))**2) > budget:
         del shapes['cvcv']
@@ -98,20 +122,32 @@ def _build_eris(mc, mo, device, batch_limit):
         tile = min(4096, c*v, max(v,16*cap))
         while tile and 8*(2*naux*tile + 4*tile**2) > budget:
             tile //= 2
+        # If the entire pacv output cannot fit, retain its two DF operands
+        # and materialize the product by rows after the core contraction.
+        if count == 1 and required + workspace > budget:
+            split_pacv = True
+            required -= 8 * int(np.prod(shapes.pop('pacv')))
+            active = np.empty((naux, n*a), dtype=np.float64)
         block = min(block, (budget-required)//workspace)
         if block < 1 or tile < 1:
             raise MemoryError(f'DF GPU needs {required/2**30:.2f} GiB plus workspace after cvcv offload')
         print('DF streamed cvcv avoided GiB', (c*v)**2*8/2**30, 'tile', tile, 'batch', block, flush=True)
         factor_bytes = 8*naux*c*v
-        if cap == 256 and count == 1 and factor_bytes + max(required + block*workspace, 8*tile**2) <= budget:
+        # Prefer a smaller DF block over uploading the same panels for every core pair.
+        resident_block = min(block, (budget - required - factor_bytes)//workspace)
+        if cap == 256 and count == 1 and resident_block >= min(16, block):
             with cp.cuda.Device(devices[0]):
                 try:
                     factors = cp.empty((naux, c*v), dtype=np.float64)
+                    block = resident_block
                 except (cp.cuda.memory.OutOfMemoryError, cp.cuda.runtime.CUDARuntimeError) as exc:
                     if getattr(exc, 'status', 2) != 2:
                         raise
         if factors is None:
             factors = np.empty((naux, c*v), dtype=np.float64)
+
+        print('DF factors', 'host' if isinstance(factors, np.ndarray) else 'GPU',
+              'aux', naux, 'block', block, flush=True)
 
     batch_limit[0] = block
 
@@ -136,6 +172,8 @@ def _build_eris(mc, mo, device, batch_limit):
                 result['vhf_c'] -= x.T @ x
             pa = cp.ascontiguousarray(l[:,:,c:o]).reshape(len(l),-1)
             cv = cp.ascontiguousarray(l[:,:c,o:]).reshape(len(l),-1)
+            if split_pacv:
+                pa.get(out=active[offset:offset+len(l)])
             if factors is not None:
                 target = factors[offset:offset+len(l)]
                 if isinstance(factors, cp.ndarray):
@@ -177,17 +215,24 @@ def _build_eris(mc, mo, device, batch_limit):
                 else:
                     eris[key] += arr.get()
     if factors is not None:
+        print('DF transform seconds', perf_counter()-start, flush=True)
         del states, data, arr
         if offset != naux:
             raise ValueError(f'Expected {naux} DF rows, got {offset}')
         with cp.cuda.Device(devices[0]):
+            if isinstance(factors, np.ndarray) and factors.nbytes + 4*2**30 < _available(cp):
+                cp.get_default_memory_pool().free_all_blocks()
+                factors = cp.asarray(factors)
             eris['cvcv'] = _stream_core(mc, factors, tile)
+            if split_pacv:
+                eris['pacv'] = _pacv_panels(active, factors, n, a, c, v)
+                del active
         del factors
-    # Retain pacv for both external spaces if the largest contraction fits.
-    free = cp.cuda.runtime.memGetInfo()[0] + cp.get_default_memory_pool().free_bytes()
-    if isinstance(eris['pacv'], cp.ndarray) and free < 4*eris['pacv'].nbytes:
+    # The two large external contractions now require only tile-sized scratch.
+    free = _available(cp)
+    if isinstance(eris['pacv'], cp.ndarray) and free < min(2**30, eris['pacv'].nbytes*3):
         eris['pacv'] = eris['pacv'].get()
-    elif not isinstance(eris['pacv'], cp.ndarray) and 5*eris['pacv'].nbytes < free:
+    elif not split_pacv and not isinstance(eris['pacv'], cp.ndarray) and eris['pacv'].nbytes + 2**30 < free:
         eris['pacv'] = cp.asarray(eris['pacv'])
     split = perf_counter()
     # Keep the reference JK operator: DF, AIMP and embedded SCF can differ.
@@ -200,31 +245,78 @@ def _build_eris(mc, mo, device, batch_limit):
     return eris
 
 
+def _external_tiles(xp, expr, left, right, weight, limit):
+    """Bound the active-index GEMM and exchange scratch by tiling the first output axis."""
+    labels, output = expr.split('->')
+    a, b, w = labels.split(',')
+    x = left.transpose([a.index(k) for k in output + w[0]])
+    y = right.transpose([b.index(k) for k in output + w[1]])
+    result = np.empty(x.shape[:-1], dtype=np.result_type(left, right, weight))
+    rows = max(1, limit // (6 * x[0].nbytes))
+    matrix = xp.asarray(weight)
+
+    def contract(start, stop):
+        block = xp.ascontiguousarray(xp.asarray(x[start:stop]))
+        other = xp.asarray(y[start:stop])
+        weighted = (block.reshape(-1, block.shape[-1]) @ matrix).reshape(block.shape)
+        weighted *= other
+        value = xp.sum(weighted, axis=-1)
+        result[start:stop] = value if xp is np else value.get()
+
+    start = 0
+    while start < len(x):
+        stop = min(len(x), start + rows)
+        try:
+            contract(start, stop)
+        except (xp.cuda.memory.OutOfMemoryError, xp.cuda.runtime.CUDARuntimeError) as exc:
+            if getattr(exc, 'status', 2) != 2 or stop-start == 1:
+                raise
+            rows = (stop-start)//2
+            continue
+        start = stop
+    return result
+
+
 class ExternalOps:
+    def __init__(self):
+        self.panel = None
+        self.source = None
+
     """Evaluate the large external-index contractions as FP64 matrix products."""
     def __getattr__(self, name):
         return getattr(np, name)
 
     def einsum(self, expr, *args, **kwargs):
         import cupy as cp
-        if isinstance(args[0], cp.ndarray):
+        if len(args) == 3 and expr.endswith(('->rji', '->rsi')):
+            free = cp.cuda.runtime.memGetInfo()[0] + cp.get_default_memory_pool().free_bytes()
             left, right, weight = args
-            labels, out = expr.split('->')
-            a,b,w = labels.split(',')
-            # Contract the active index once per row, including the exchange term.
-            order = [a.index(k) for k in out+w[0]]
-            reverse = [b.index(k) for k in out+w[1]]
-            x = cp.ascontiguousarray(left.transpose(order))
-            y = right.transpose(reverse)
-            rows = x.reshape(-1, x.shape[-1])
-            weighted = (rows @ cp.asarray(weight)).reshape(x.shape)
-            return cp.asnumpy(cp.sum(weighted*y,axis=-1))
+            if self.source is not left:
+                self.panel = self.source = None
+                free = _available(cp)
+            if isinstance(left, np.ndarray) and left is right and (self.panel is not None or left.nbytes + 2**30 < free):
+                # Sijr and Srsi each reuse one strided view four times. Upload
+                # the underlying contiguous orbital range only once per space.
+                if self.panel is None:
+                    order = tuple(np.argsort(left.strides)[::-1])
+                    packed = left.transpose(order)
+                    if packed.flags.c_contiguous:
+                        try:
+                            self.panel = cp.asarray(packed).transpose(tuple(np.argsort(order)))
+                            self.source = left
+                        except (cp.cuda.memory.OutOfMemoryError, cp.cuda.runtime.CUDARuntimeError) as exc:
+                            if getattr(exc, 'status', 2) != 2:
+                                raise
+                if self.panel is not None:
+                    left = right = self.panel
+                    free = _available(cp)
+            return _external_tiles(cp, expr, left, right, weight, limit=min(2**30, free//2))
         if expr.endswith("->ir") and len(args) == 2:
             return cp.asnumpy(cp.einsum(expr, *[cp.asarray(x) for x in args]))
         if len(args) != 3 or kwargs or sum(x.nbytes for x in args)*4 > cp.cuda.runtime.memGetInfo()[0]:
             return np.einsum(expr, *args, **kwargs)
         left, right, weight = args
-        if expr.endswith(('->ir','->rji','->rsi')):
+        if expr.endswith('->ir'):
             # Group all (r,i) rows. Contract the active indices of the
             # right tensor with the density before the rowwise dot.
             labels, output = expr.split('->')
@@ -293,8 +385,13 @@ def kernel(solver, original, device=None):
         if tensor:
             ops[tensor] = active_contraction(getattr(nevpt2,tensor),'gpu')
         parts[name] = _bind(original.__globals__[name],**ops)
-    for name in ('Sir', 'Sijr', 'Srsi'):
-        parts[name] = _bind(original.__globals__[name], numpy=ExternalOps())
+    parts['Sir'] = _bind(original.__globals__['Sir'], numpy=ExternalOps())
+
+    def external(fn, *args, **kwargs):
+        return _bind(fn, numpy=ExternalOps())(*args, **kwargs)
+
+    for name in ('Sijr', 'Srsi'):
+        parts[name] = partial(external, original.__globals__[name])
     import cupy as cp
     def active_matrix(fn):
         # Keep all intermediates inside each active-space builder on the device.
