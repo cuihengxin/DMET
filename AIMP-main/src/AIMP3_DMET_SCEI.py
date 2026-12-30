@@ -127,6 +127,13 @@ def make_rodm1e(mo_energy, mo_coeff, nelec):
 def _get_jk(mol1:gto.Mole, mol2:gto.Mole, dm2):
     # return matrix of j and k
     mol12 = mol1 + mol2
+    # Apply the optional libcint primitive cutoff only to this site's ERIs.
+    cutoff = os.getenv('AIMP_ERI_TOL', '1e-16')
+    if cutoff:
+        tol = float(cutoff)
+        if not 0 < tol < 1:
+            raise ValueError('AIMP_ERI_TOL must be between 0 and 1')
+        mol12._env[gto.PTR_EXPCUTOFF] = -np.log(tol)
     nb1 = mol1.nbas
     nb2 = mol2.nbas
 
@@ -154,7 +161,7 @@ def _get_jk_ab(mol1:gto.Mole, mol2:gto.Mole, dm2a, dm2b):
 def _get_proj(mol1:gto.Mole, mol2:gto.Mole, dme):
     # return - | \psi+i \rangle \langle \psi_i | 
     S = gto.mole.intor_cross('int1e_ovlp', mol1, mol2)
-    projmat = - np.einsum('ij,jk,lk->il', S, dme, S)
+    projmat = -(S @ dme @ S.T)
     return projmat
 
 def _get_elecclus_nucenv(mol1:gto.Mole, mol2:gto.Mole):
@@ -223,10 +230,33 @@ def get_proj(mol1:gto.Mole, nsur, mol2_lists, dme2_list):
             fb += _get_proj(mol1, mol2, dme2b)
     return (fa, fb)
 
+def _site_jk(task):
+    from pyscf import lib
+    mol, ion, density, threads = task
+    lib.num_threads(threads)
+    return _get_jk(mol, ion, density)
+
 def get_jk(mol1:gto.Mole, nsur, mol2_lists, dm2_list, dm2ab_list=None):
     j = 0.0
     if dm2ab_list is None:
         k = 0.0
+        from pyscf import lib
+        available = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+        # This driver launches one Python process, including legacy sbatch -n jobs.
+        allocated = os.getenv('SLURM_CPUS_PER_TASK') or os.getenv('SLURM_CPUS_ON_NODE')
+        budget = min(available, int(allocated) if allocated else lib.num_threads())
+        sites = sum(len(group) for group in mol2_lists[:nsur])
+        workers = min(max(1, sites), budget, int(os.getenv('AIMP_WORKERS', '8')))
+        if workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            threads = 1
+            tasks = ((mol1, ion, dm2_list[i], threads)
+                     for i in range(nsur) for ion in mol2_lists[i])
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for dj, dk in pool.map(_site_jk, tasks):
+                    j += dj
+                    k += dk
+            return j, k
         for i in range(nsur):
             mol2_list = mol2_lists[i]
             dm2 = dm2_list[i]
@@ -288,7 +318,7 @@ def get_nucclus_elecenv(mol1:gto.Mole, nsur, mol2_lists, dm2_list):
 
 def _get_ortho_reg(mol1:gto.Mole, mol2:gto.Mole, dm2):
     S = gto.mole.intor_cross('int1e_ovlp', mol1, mol2)
-    regmat = np.einsum('ij,jk,lk->il', S, dm2, S)
+    regmat = S @ dm2 @ S.T
     return regmat
 
 def get_ortho_reg(mol1:gto.Mole, nsur, mol2_lists, dm2_list, coef=0.5):
@@ -303,6 +333,8 @@ def get_ortho_reg(mol1:gto.Mole, nsur, mol2_lists, dm2_list, coef=0.5):
         elif isinstance(coef, float) or isinstance(coef, int):
             coefi = coef
 
+        if coefi == 0:
+            continue
         for mol2 in mol2_list:
             f += coefi * _get_ortho_reg(mol1, mol2, dm2)
     return f
@@ -352,7 +384,9 @@ def get_ecpclus_elecenv(mol1:gto.Mole, nsur, mol2_lists, dm2_list):
 def get_hcore(mf, mol=None):
     if mol is None: mol = mf.mol
     h0 = mf.x2c().get_hcore(mol = mol)
-    j, k = get_jk(mol, mf.nsur, mf.mol2_lists, mf.dm2_list, getattr(mf, 'dm2ab_list', None))
+    # Restricted exchange uses K[Da] + K[Db] = K[Da + Db].
+    spin_dm = getattr(mf, 'dm2ab_list', None) if isinstance(mf, (uhf.UHF, uks.UKS)) else None
+    j, k = get_jk(mol, mf.nsur, mf.mol2_lists, mf.dm2_list, spin_dm)
     proj = get_proj(mol, mf.nsur, mf.mol2_lists, mf.dme2_list)
     nuc = get_elecclus_nucenv(mol, mf.mol2_lists)
     orthoreg = get_ortho_reg(mol, mf.nsur,

@@ -60,6 +60,22 @@ def sacasscf_nevpt2(mc, method='SC', **kwargs):
         raise NotImplementedError('Currently only SC-, PC-(FIC-) and QD- are supported')
 
 from pyscf.fci.addons import _unpack_nelec
+def _fixed_hcore_reference(mc):
+    """Share only the AO one-electron operator within this fixed embedding."""
+    from copy import copy
+    ref = copy(mc)
+    ref._scf = copy(mc._scf)
+    hcore = mc._scf.get_hcore()
+
+    def get_hcore(mol=None):
+        if mol is None or mol is mc.mol:
+            return hcore.copy()
+        return mc._scf.get_hcore(mol)
+
+    ref._scf.get_hcore = get_hcore
+    return ref
+
+
 def sacasscf_nevpt2_undo_ver(mc):
     from pyscf.mcscf.addons import StateAverageFCISolver
     from pyscf.mcscf.df import _DFCAS
@@ -70,6 +86,7 @@ def sacasscf_nevpt2_undo_ver(mc):
             spins.append(solver.spin)
             nroots.append(solver.nroots)
         e_corrs = []
+        mc = _fixed_hcore_reference(mc)
         print('undo state_average')
         sa_fcisolver = mc.fcisolver
         mc.fcisolver = mc.fcisolver.undo_state_average()
@@ -104,6 +121,7 @@ def sacasscf_nevpt2_casci_ver(mc):
             spins.append(solver.spin)
             nroots.append(solver.nroots)
         e_corrs = []
+        mc = _fixed_hcore_reference(mc)
         for i, spin in enumerate(spins):
             print('CASCI')
             mc_ci = mcscf.CASCI(mc._scf, mc.ncas, mc.nelecas)
