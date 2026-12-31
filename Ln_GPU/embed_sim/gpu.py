@@ -10,6 +10,14 @@ from embed_sim.sacasscf_mixer import _fixed_hcore_reference
 
 
 def sacasscf_mixer(mf, ncas, nelec, statelis=None, weights=None, fix_spin_shift=0.5):
+    from .spin_utils import gen_statelis
+    if statelis is not None:
+        counts = np.asarray(statelis)
+        maximum = gen_statelis(ncas, nelec)
+        if (counts.ndim != 1 or counts.dtype.kind not in 'iu' or len(counts) > len(maximum)
+                or not counts.any() or np.any(counts < 0) or np.any(counts > maximum[:len(counts)])):
+            raise ValueError(f"Invalid roots by 2S: {statelis}, maxima {maximum.tolist()}")
+        statelis = counts.tolist()
     mc = cpu.sacasscf_mixer(mf, ncas, nelec, statelis, weights, fix_spin_shift)
     mc.conv_tol = 1e-10
     mc.conv_tol_grad = 1e-6
@@ -41,8 +49,12 @@ def sacasscf_nevpt2(mc, method='SC', ngpu=None):
         ngpu = visible
     if not 1 <= ngpu <= visible:
         raise ValueError('Check visible GPUs')
+    from .packed_df import release
+    release(mc._scf.with_df)
     ref = _fixed_hcore_reference(mc)
-    energies = []
+    from queue import SimpleQueue
+    tasks = SimpleQueue()
+    total = 0
     for solver in ref.fcisolver.fcisolvers:
         spin = solver.spin
         ci = mcscf.CASCI(ref._scf, ref.ncas, _unpack_nelec(ref.nelecas, spin))
@@ -52,33 +64,43 @@ def sacasscf_nevpt2(mc, method='SC', ngpu=None):
         ci.kernel(ref.mo_coeff.copy())
         if not np.all(ci.converged):
             raise RuntimeError('CASCI failed to converge')
-        count = min(ngpu, solver.nroots)
+        for root in range(solver.nroots):
+            tasks.put((total, spin, root, ci))
+            total += 1
 
-        def worker(device):
-            values = []
-            with cp.cuda.Device(device):
-                for root in range(device, solver.nroots, count):
-                    obj = copy(ci)
-                    obj.ci = [v.copy() for v in ci.ci] if isinstance(ci.ci, list) else ci.ci.copy()
-                    obj.mo_coeff = ci.mo_coeff.copy()
-                    obj.fcisolver = copy(ci.fcisolver)
-                    pt = DFNEVPT(obj, root=root, spin=spin)
-                    pt.verbose = logger.INFO-1
-                    energy = df_pt_gpu.kernel(pt, DFNEVPT._cpu_kernel, device=device)
-                    print('GPU', device, 'spin', spin, 'root', root, 'SC', energy, flush=True)
-                    values.append((root, energy))
-            return values
+    count = min(ngpu, total)
+    energies = np.empty(total)
+    for _ in range(count):
+        tasks.put(None)
 
+    def worker(device):
+        with cp.cuda.Device(device):
+            while True:
+                task = tasks.get()
+                if task is None:
+                    return
+                index, spin, root, ci = task
+                obj = copy(ci)
+                obj.ci = [v.copy() for v in ci.ci] if isinstance(ci.ci, list) else ci.ci.copy()
+                obj.mo_coeff = ci.mo_coeff.copy()
+                obj.fcisolver = copy(ci.fcisolver)
+                pt = DFNEVPT(obj, root=root, spin=spin)
+                pt.verbose = logger.INFO-1
+                energy = df_pt_gpu.kernel(pt, DFNEVPT._cpu_kernel, device=device)
+                print('GPU', device, 'spin', spin, 'root', root, 'SC', energy, flush=True)
+                energies[index] = energy
+
+    if count:
         with ThreadPoolExecutor(max_workers=count) as pool:
-            results = [pair for group in pool.map(worker, range(count)) for pair in group]
-        energies.extend(value for _, value in sorted(results))
+            list(pool.map(worker, range(count)))
     return np.asarray(energies)
 
 
 def density_fit(mf, auxbasis=None):
     """Generate high-l factors with libcint and contract ROHF densities on CUDA."""
     import cupy as cp
-    from pyscf import lib
+    from gpu4pyscf.lib.cupy_helper import unpack_tril
+    from .packed_df import packed_blocks
     from pyscf.df.df_jk import _DFHF
     fitted = mf.density_fit(auxbasis=auxbasis)
     fitted.with_df.build()
@@ -89,18 +111,26 @@ def density_fit(mf, auxbasis=None):
         if dm is None:
             dm = fitted.make_rdm1()
         n = fitted.mol.nao
+        if np.iscomplexobj(dm) or dm.dtype != np.float64:
+            return _DFHF.get_jk(fitted, mol, dm, hermi, with_j, with_k, omega)
         density = cp.asarray(dm).reshape(-1, n, n)
-        j = cp.zeros_like(density) if with_j else None
+        j = None
         k = cp.zeros_like(density) if with_k else None
-        for block in fitted.with_df.loop(blksize=128):
-            factors = cp.asarray(lib.unpack_tril(block))
+        if with_j:
+            i, col = cp.tril_indices(n)
+            weights = density[:, i, col] + density[:, col, i]
+            weights[:, i == col] *= .5
+            packed_j = cp.zeros_like(weights)
+        for block in packed_blocks(fitted.with_df, 128):
             if with_j:
-                b = factors.reshape(len(block), -1)
-                j += ((density.reshape(len(density), -1) @ b.T) @ b).reshape(j.shape)
+                packed_j += (weights @ block.T) @ block
             if with_k:
+                factors = unpack_tril(block)
                 x = factors.reshape(-1, n)
                 for target, d in zip(k, density):
                     target += x.T @ (d @ factors).reshape(x.shape)
+        if with_j:
+            j = unpack_tril(packed_j)
         return tuple(None if value is None else cp.asnumpy(value).reshape(dm.shape)
                      for value in (j, k))
 

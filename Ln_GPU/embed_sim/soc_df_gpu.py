@@ -1,4 +1,5 @@
 """CPU libcint three-centre integrals, CUDA DF metric and SOC contractions."""
+import os
 from tempfile import TemporaryFile
 from time import perf_counter
 
@@ -7,16 +8,21 @@ from pyscf import df, gto, lib
 from pyscf.df import outcore
 
 
-def df_soc_gpu(mol, density, auxbasis=None):
+def df_soc_gpu(mol, density, auxbasis=None, with_df=None):
     import cupy as cp
 
+    profile = os.getenv("AIMP_SOC_PROFILE") == "1"
+
     def stamp():
+        if not profile:
+            return 0.0
         cp.cuda.get_current_stream().synchronize()
         return perf_counter()
 
+
     def run(storage):
         try:
-            return _run(mol, density, auxbasis, storage, stamp)
+            return _run(mol, density, auxbasis, storage, stamp, with_df, profile)
         except (cp.cuda.memory.OutOfMemoryError, cp.cuda.runtime.CUDARuntimeError) as exc:
             if getattr(exc, 'status', 2) != 2:
                 raise
@@ -34,11 +40,12 @@ def df_soc_gpu(mol, density, auxbasis=None):
     return result
 
 
-def _run(mol, density, auxbasis, storage, stamp):
+def _run(mol, density, auxbasis, storage, stamp, with_df, profile):
     import cupy as cp
     from cupyx.scipy.linalg import solve_triangular
 
-    t0 = stamp()
+    cp.cuda.get_current_stream().synchronize()
+    t0 = perf_counter()
     aux = df.addons.make_auxmol(mol, auxbasis)
     metric = aux.intor('int2c2e', hermi=1)
     from cupyx import errstate
@@ -48,18 +55,21 @@ def _run(mol, density, auxbasis, storage, stamp):
             projector = None
             rank = aux.nao
         except np.linalg.LinAlgError:
+            lower = None
             projector = cp.asarray(outcore._eig_decompose(aux, metric, 1e-7))
             rank = len(projector)
     n = mol.nao
     pairs = n * (n + 1) // 2
     dm = cp.asarray(density)
     symmetric = np.array_equal(density, density.T)
-    j, k, k2 = cp.zeros((3, 3, n, n), dtype=cp.result_type(dm, float))
-    free = cp.cuda.runtime.memGetInfo()[0]
+    j, k = cp.zeros((2, 3, n, n), dtype=cp.result_type(dm, float))
+    if not symmetric:
+        k2 = cp.zeros_like(k)
     pool = cp.get_default_memory_pool()
+    free = cp.cuda.runtime.memGetInfo()[0] + pool.free_bytes()
     if pool.get_limit():
-        free = min(free, max(0, pool.get_limit() - pool.total_bytes()))
-    size = 4 * pairs * rank * 8
+        free = min(free, max(0, pool.get_limit() - pool.used_bytes()))
+    size = pairs * aux.nao * 8
     device = storage == 'auto' and size < free * .70
     budget = min(2**30, int((free - (size if device else 0)) * .35))
     rows = max(1, budget // (8 * aux.nao * 6))
@@ -68,7 +78,7 @@ def _run(mol, density, auxbasis, storage, stamp):
           "GPU" if device else "host", flush=True)
     timings = dict(integrals=0., transfer=0., fit=0., contraction=0.)
     with TemporaryFile(dir=lib.param.TMPDIR) as tmp:
-        shape = (4, rank, pairs)
+        shape = (aux.nao, pairs)
         factors = cp.empty(shape) if device else np.memmap(tmp, mode='w+', shape=shape, dtype='float64')
         def fit(part, target):
             t = stamp()
@@ -80,6 +90,11 @@ def _run(mol, density, auxbasis, storage, stamp):
                 value = solve_triangular(lower, rhs, lower=True, overwrite_b=True)
             else:
                 value = projector @ rhs
+            # Apply the inverse metric to the scalar Coulomb integral only.
+            if projector is None:
+                value = solve_triangular(lower, value, lower=True, trans="T", overwrite_b=True)
+            else:
+                value = projector.T @ value
             timings['fit'] += stamp() - t
             t = stamp()
             if device:
@@ -102,34 +117,38 @@ def _run(mol, density, auxbasis, storage, stamp):
                     continue
                 start = stop
 
-        # Have libcint fill one reusable page-locked buffer directly.
-        # PySCF's combined shell list indexes auxiliary shells after the AO shells.
-        ranges = list(outcore._guess_shell_ranges(mol, rows, 's2ij'))
         env = gto.conc_env(mol._atm, mol._bas, mol._env, aux._atm, aux._bas, aux._env)
-        try:
-            buffer = cp.cuda.alloc_pinned_memory(24 * aux.nao * max(r[2] for r in ranges))
-        except (MemoryError, cp.cuda.runtime.CUDARuntimeError) as exc:
-            if getattr(exc, 'status', 2) != 2:
-                raise
-            buffer = None
-        for label, comp, offset in [('int3c2e', 1, 0), ('int3c2e_pvxp1', 3, 1)]:
+        # Only PySCF in-core, full-rank CD factors from the same auxiliary
+        # functions can be unwhitened using the transpose triangular solve.
+        source = getattr(with_df, "_cderi", None)
+        other = getattr(with_df, "auxmol", None)
+        reuse = (projector is None and type(with_df) is df.DF and with_df.mol is mol
+                 and isinstance(source, np.ndarray) and source.shape == shape
+                 and source.dtype == np.float64 and other is not None
+                 and other.cart == aux.cart and np.array_equal(other._bas, aux._bas)
+                 and np.array_equal(other._atm, aux._atm)
+                 and np.array_equal(other._env, aux._env))
+        if reuse:
+            def restore(a, b):
+                rhs = cp.array(source[:, a:b], order="F", copy=True)
+                value = solve_triangular(lower, rhs, lower=True, trans="T", overwrite_b=True)
+                factors[:, a:b] = value if device else value.get()
+            tiles(pairs, rows, restore)
+        else:
             start = 0
-            for lo, hi, count in ranges:
+            for lo, hi, count in outcore._guess_shell_ranges(mol, rows, 's2ij'):
                 t = stamp()
                 shells = (lo, hi, 0, mol.nbas, mol.nbas, mol.nbas + aux.nbas)
-                raw = gto.moleintor.getints3c(mol._add_suffix(label), *env,
-                                              shls_slice=shells, comp=comp,
-                                              aosym='s2ij', out=buffer)
+                raw = gto.moleintor.getints3c(mol._add_suffix('int3c2e'), *env,
+                                              shls_slice=shells, comp=1, aosym='s2ij')
                 timings['integrals'] += stamp() - t
                 def fit_columns(a, b):
-                    for axis, part in enumerate(raw.reshape(comp, count, aux.nao)):
-                        fit(part[a:b], factors[offset+axis, :, start+a:start+b])
+                    fit(raw[a:b], factors[:, start+a:start+b])
                 tiles(count, rows, fit_columns)
                 start += count
                 del raw
-            print(label, timings, flush=True)
-
-        del buffer
+        del lower, projector, metric
+        loc = aux.ao_loc_nr()
         i, jcol = cp.tril_indices(n)
         def unpack(packed, sign):
             full = cp.empty((len(packed), n, n))
@@ -139,28 +158,51 @@ def _run(mol, density, auxbasis, storage, stamp):
 
         def contract(start, stop):
             t = stamp()
-            block = cp.asarray(factors[:, start:stop])
+            lo, hi = np.searchsorted(loc, [start, stop])
+            shells = (0, mol.nbas, 0, mol.nbas, mol.nbas+int(lo), mol.nbas+int(hi))
+            raw = gto.moleintor.getints3c(mol._add_suffix('int3c2e_pvxp1'), *env,
+                                          shls_slice=shells, comp=3, aosym='s2ij')
+            timings['integrals'] += stamp() - t
+            t = stamp()
+            block = cp.asarray(factors[start:stop])
+            parts = cp.asarray(raw.transpose(0, 2, 1), order='C')
             timings['transfer'] += stamp() - t
             t = stamp()
-            coul = unpack(block[0], 1)
+            coul = unpack(block, 1)
             weights = coul.reshape(len(coul), -1) @ dm.ravel()
             right = (dm @ coul).reshape(-1, n)
             # Commit only after the full tile succeeds to avoid double counting.
-            dj, dk, dk2 = cp.zeros((3, 3, n, n), dtype=j.dtype)
+            dj, dk = cp.zeros((2, 3, n, n), dtype=j.dtype)
+            if not symmetric:
+                dk2 = cp.zeros_like(k)
             for axis in range(3):
-                soc = unpack(block[axis+1], -1)
+                soc = unpack(parts[axis], -1)
                 dj[axis] = (weights @ soc.reshape(len(coul), -1)).reshape(n, n)
                 dk[axis] = soc.transpose(1, 0, 2).reshape(n, -1) @ right
                 if not symmetric:
                     dk2[axis] = coul.reshape(-1, n).T @ (dm @ soc).reshape(-1, n)
             cp.add(j, dj, out=j)
             cp.add(k, dk, out=k)
-            cp.add(k2, dk2, out=k2)
+            if not symmetric:
+                cp.add(k2, dk2, out=k2)
             timings['contraction'] += stamp() - t
 
-        tiles(rank, batch, contract)
+        # libcint requires whole auxiliary shells, including on retry.
+        lo = 0
+        while lo < aux.nbas:
+            hi = max(lo+1, int(np.searchsorted(loc, loc[lo]+batch, side="right"))-1)
+            try:
+                contract(int(loc[lo]), int(loc[hi]))
+            except (cp.cuda.memory.OutOfMemoryError, cp.cuda.runtime.CUDARuntimeError) as exc:
+                if getattr(exc, 'status', 2) != 2 or hi == lo+1:
+                    raise
+                batch = max(1, (int(loc[hi])-int(loc[lo]))//2)
+            else:
+                lo = hi
+                continue
+            pool.free_all_blocks()
     if symmetric:
         k2 = -k.transpose(0, 2, 1)
     result = j.get(), k.get(), k2.get()
-    print("DF SOC CUDA seconds", timings, "total", stamp()-t0, flush=True)
+    print("DF SOC CUDA seconds", timings if profile else "", "total", perf_counter()-t0, flush=True)
     return result

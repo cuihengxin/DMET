@@ -28,7 +28,6 @@ def sacasscf_mixer(mf, ncas, nelec, statelis=None, weights=None, fix_spin_shift=
     unit = 8*n*n
     limit = int(os.getenv('AIMP_CAS_BATCH', '0')) or aux
     reserve = max(512*2**20, int(cp.cuda.runtime.memGetInfo()[1]*.10))
-    factors = None
 
     def available():
         pool = cp.get_default_memory_pool()
@@ -39,76 +38,46 @@ def sacasscf_mixer(mf, ncas, nelec, statelis=None, weights=None, fix_spin_shift=
 
     oom = (cp.cuda.memory.OutOfMemoryError, cp.cuda.runtime.CUDARuntimeError)
 
-    def load_df(target, size):
-        offset = 0
-        for block in mf.with_df.loop(blksize=size):
-            target[offset:offset+len(block)].set(lib.unpack_tril(block))
-            offset += len(block)
-        if offset != aux:
+    from gpu4pyscf.lib.cupy_helper import unpack_tril
+    from .packed_df import packed_blocks, release
+
+    def panels(batch, streaming):
+        total = 0
+        for packed in packed_blocks(mf.with_df, batch, cache_allowed=not streaming):
+            total += len(packed)
+            yield unpack_tril(packed)
+        if total != aux:
             raise RuntimeError("Incomplete DF factors")
 
-    # Keep factors resident only if there is room for a useful JK panel.
-    if unit*(aux+min(aux,128)+8) <= available():
-        try:
-            factors = cp.empty((aux,n,n),dtype=cp.float64)
-            load_df(factors,min(128,limit))
-        except oom as exc:
-            if getattr(exc,'status',2) != 2:
-                raise
-            factors = None
-            cp.get_default_memory_pool().free_all_blocks()
-
-    def panels(batch):
-        if factors is not None:
-            for start in range(0,aux,batch):
-                yield factors[start:start+batch]
-        else:
-            # Keep CPU unpack buffers small even for large GPU panels.
-            buf = cp.empty((batch,n,n),dtype=cp.float64)
-            used = total = 0
-            for block in mf.with_df.loop(blksize=min(batch,128)):
-                for start in range(0,len(block),batch):
-                    chunk = block[start:start+batch]
-                    if used + len(chunk) > batch:
-                        yield buf[:used]
-                        used = 0
-                    buf[used:used+len(chunk)].set(lib.unpack_tril(chunk))
-                    used += len(chunk)
-                    total += len(chunk)
-            if used:
-                yield buf[:used]
-            if total != aux:
-                raise RuntimeError("Incomplete DF factors")
+    streaming = False
 
     def contract(fn, work):
-        nonlocal factors, limit
-        per_row = work + (unit if factors is None else 0)
+        nonlocal limit
+        per_row = work + 2*unit
         batch = min(aux,limit,max(1,(available()-8*unit)//per_row))
+        nonlocal streaming
+        streaming = False
         while True:
             try:
                 return fn(batch)
             except oom as exc:
                 if getattr(exc,'status',2) != 2:
                     raise
-                if batch == 1 and factors is None:
+                if batch == 1 and streaming:
                     raise
             # Restart with fresh accumulators so a partial sum is never counted twice.
-            if batch == 1:
-                factors = None
+            streaming = True
+            release(mf.with_df)
             limit = batch = max(1,batch//2)
             cp.get_default_memory_pool().free_all_blocks()
             print('CAS DF retry batch',batch,flush=True)
-
-    print('CAS DF',aux,'storage','GPU' if factors is not None else 'host DF',
-          'initial JK batch',min(aux,limit,max(1,(available()-8*unit)//(
-              unit if factors is not None else 2*unit))),flush=True)
 
     def get_jk(mol, dm, *args, **kwargs):
         d = cp.asarray(dm)
         def build(batch):
             j = cp.zeros_like(d, dtype=cp.result_type(d, cp.float64))
             k = cp.zeros_like(j)
-            for panel in panels(batch):
+            for panel in panels(batch, streaming):
                 b = panel.reshape(len(panel),-1)
                 x = panel.reshape(-1,n)
                 j += ((d.reshape(-1) @ b.T) @ b).reshape(d.shape)
@@ -121,7 +90,7 @@ def sacasscf_mixer(mf, ncas, nelec, statelis=None, weights=None, fix_spin_shift=
         act = mo[:,self.ncore:self.ncore+self.ncas]
         def build(batch):
             ao_aaa = cp.zeros((n*ncas,ncas*ncas),dtype=cp.float64)
-            for panel in panels(batch):
+            for panel in panels(batch, streaming):
                 p = panel @ act
                 q = act.T @ p
                 ao_aaa += p.reshape(len(panel),-1).T @ q.reshape(len(panel),-1)

@@ -19,13 +19,38 @@ def _pacv_panels(active, factors, n, a, c, v):
     import cupy as cp
     out = np.empty((n*a, c*v))
     step = max(1, min(256, _available(cp)//(32*(len(active)+c*v))))
-    for i in range(0, n*a, step):
-        x = cp.asarray(active[:, i:i+step])
-        if isinstance(factors, cp.ndarray):
-            (x.T @ factors).get(out=out[i:i+step])
-        else:
-            for j in range(0, c*v, 4096):
-                out[i:i+step, j:j+4096] = (x.T @ cp.asarray(factors[:, j:j+4096])).get()
+    resident = isinstance(factors, cp.ndarray)
+
+    def product(i, end, j, stop):
+        x = cp.asarray(active[:, i:end])
+        y = factors[:, j:stop] if resident else cp.asarray(factors[:, j:stop])
+        out[i:end, j:stop] = (x.T @ y).get()
+
+    i = 0
+    while i < n*a:
+        end = min(i+step, n*a)
+        budget = max(0, _available(cp)//32 - len(active)*(end-i))
+        width = max(1, budget//(end-i + (0 if resident else len(active))))
+        j = 0
+        while j < c*v:
+            stop = min(j+width, c*v)
+            try:
+                product(i, end, j, stop)
+            except (cp.cuda.memory.OutOfMemoryError, cp.cuda.runtime.CUDARuntimeError) as exc:
+                if getattr(exc, 'status', 2) != 2 or (end-i == 1 and stop-j == 1):
+                    raise
+            else:
+                j = stop
+                continue
+            # The exception and its temporaries are now out of scope.
+            cp.get_default_memory_pool().free_all_blocks()
+            if stop-j > 1:
+                width = (stop-j)//2
+            else:
+                step = (end-i)//2
+                end = i+step
+                j = 0
+        i = end
     return out.reshape(n, a, c, v)
 
 
@@ -272,8 +297,10 @@ def _external_tiles(xp, expr, left, right, weight, limit):
             if getattr(exc, 'status', 2) != 2 or stop-start == 1:
                 raise
             rows = (stop-start)//2
+        else:
+            start = stop
             continue
-        start = stop
+        xp.get_default_memory_pool().free_all_blocks()
     return result
 
 
@@ -289,7 +316,7 @@ class ExternalOps:
     def einsum(self, expr, *args, **kwargs):
         import cupy as cp
         if len(args) == 3 and expr.endswith(('->rji', '->rsi')):
-            free = cp.cuda.runtime.memGetInfo()[0] + cp.get_default_memory_pool().free_bytes()
+            free = _available(cp)
             left, right, weight = args
             if self.source is not left:
                 self.panel = self.source = None
@@ -427,6 +454,48 @@ def kernel(solver, original, device=None):
         parts['fci'] = fci
         # Srs removes two active electrons.
         parts['Srs'] = lambda *args: (0.,0.)
+    elif (solver.nelecas[1] == 0 and solver.nelecas[0] > 1
+          and not getattr(solver.fcisolver, 'nevpt_intermediate', None)):
+        from types import SimpleNamespace
+        from .polarized_rdm import PolarizedRDM
+        base = original.__globals__
+        products = None
+
+        def polarized_dm(kernel, bra, ket, norb, nelec, *args, **kwargs):
+            nonlocal products
+            if (kernel == 'FCI3pdm_kern_sf' and bra.dtype == np.float64
+                    and np.array_equal(bra, ket)
+                    and PolarizedRDM.fits(norb, nelec[0], _available(cp))):
+                try:
+                    products = PolarizedRDM(ket, norb, nelec[0], cp)
+                    return products.densities()
+                except (cp.cuda.memory.OutOfMemoryError, cp.cuda.runtime.CUDARuntimeError) as exc:
+                    if getattr(exc, 'status', 2) != 2:
+                        raise
+                    products = None
+                cp.get_default_memory_pool().free_all_blocks()
+            return base['fci'].rdm.make_dm123(kernel, bra, ket, norb, nelec, *args, **kwargs)
+
+        def contracted(name, eri, ci, norb, nelec, links):
+            nonlocal products
+            if products is not None and name in ('NEVPTkern_cedf_aedf', 'NEVPTkern_aedf_ecdf'):
+                try:
+                    result = products.contracted(name, eri)
+                    if name == 'NEVPTkern_aedf_ecdf':
+                        products = None
+                    return result
+                except (cp.cuda.memory.OutOfMemoryError, cp.cuda.runtime.CUDARuntimeError) as exc:
+                    if getattr(exc, 'status', 2) != 2:
+                        raise
+                    products = None
+                cp.get_default_memory_pool().free_all_blocks()
+            return base['_contract4pdm'](name, eri, ci, norb, nelec, links)
+
+        fci = SimpleNamespace(**vars(base['fci']))
+        fci.rdm = SimpleNamespace(**vars(fci.rdm))
+        fci.rdm.make_dm123 = polarized_dm
+        parts['fci'] = fci
+        parts['_contract4pdm'] = contracted
     if os.getenv('AIMP_PT_PROFILE') == '1':
         from pyscf.lib import logger
         solver.verbose = logger.DEBUG

@@ -1,7 +1,14 @@
 import numpy as np
 from scipy.special import comb
 import itertools 
-from sympy.physics.wigner import wigner_3j
+from functools import lru_cache
+from sympy.physics.wigner import wigner_3j as _symbolic_3j
+
+
+@lru_cache(maxsize=None)
+def wigner_3j(*args):
+    return float(_symbolic_3j(*args))
+
 import os
 from collections.abc import Iterable
 
@@ -82,6 +89,24 @@ def df_soc_jk(mol, density, auxbasis=None):
     return vj, vk, vk2
 
 
+def polarized_soc_block(ci, z, spin):
+    """Contract each one-body SOC component once per ket for (Nalpha, 0)."""
+    from scipy.sparse import csr_matrix
+    n = z.shape[1]
+    links = cistring.gen_linkstr_index(range(n), spin)
+    p, q, dest, sign = links.reshape(-1, 4).T
+    source = np.repeat(np.arange(len(links)), links.shape[1])
+    vectors = np.asarray(ci).reshape(len(ci), len(links))
+    factor = 0.5 / wigner_3j(spin/2, 1, spin/2, -spin/2, 0, spin/2)
+    result = []
+    for component in z:
+        # PySCF uses dm[i,j] = <bra|E_ji|ket>. Y indexes ket first.
+        op = csr_matrix((component[q, p] * sign, (dest, source)),
+                        shape=(len(links), len(links)))
+        result.append((vectors.conj() @ (op @ vectors.T)).T * factor)
+    return np.asarray(result)
+
+
 class SISO():
     def __init__(self, title, mc, statelis=None, amfi=False, save_mag=True, save_Hmat=False, save_old_Hal=False, verbose=5, soc_method="cpu", soc_auxbasis=None):
         if soc_method not in ("cpu", "gpu", "df", "df_gpu"):
@@ -117,7 +142,7 @@ class SISO():
         self.Y = None
         # self.Y = np.zeros((np.sum(self.statelis), np.sum(self.statelis), 3), dtype = complex)
         self.SOC_Hamiltonian = np.zeros((self.nstates, self.nstates), dtype = complex)
-        self.full_trans_dm = np.zeros((self.nstates, self.nstates, self.mc.ncas, self.mc.ncas), dtype = complex)
+        self.full_trans_dm = None
 
         self.amfi = amfi
         self.with_df = False
@@ -144,6 +169,8 @@ class SISO():
         return np.array([S, MS, alpha], dtype=int)
     
     def make_full_trans_dm(self):
+        if self.full_trans_dm is None:
+            self.full_trans_dm = np.zeros((self.nstates, self.nstates, self.mc.ncas, self.mc.ncas), dtype = complex)
         np.save('mo_coeff', self.mc.mo_coeff)
         np.save('e_states', self.mc.e_states)
         mc = self.mc
@@ -268,7 +295,8 @@ class SISO():
                 vk2[:,ao_start:ao_end,ao_start:ao_end] = lib.einsum('xijkl,li->xkj',p1vxp1,sodm1[ao_start:ao_end,ao_start:ao_end])
         elif self.soc_method == "df_gpu":
             from .soc_df_gpu import df_soc_gpu
-            vj, vk, vk2 = df_soc_gpu(self.mol, sodm1, self.soc_auxbasis)
+            vj, vk, vk2 = df_soc_gpu(self.mol, sodm1, self.soc_auxbasis,
+                                       with_df=getattr(self.mc._scf, "with_df", None))
         elif self.soc_method == "df":
             vj, vk, vk2 = df_soc_jk(self.mol, sodm1, self.soc_auxbasis)
         elif (self.soc_method == "gpu"
@@ -303,6 +331,12 @@ class SISO():
         for S1, S2 in itertools.product(range(0, self.Smax), range(0, self.Smax)):
             S1 = int(S1)
             S2 = int(S2)
+            if S1 == S2 and S1 == int(np.sum(mc.nelecas)) and S1 > 1:
+                roots = self.casscf_state_idx[S1]
+                if len(roots):
+                    idx = np.ix_(np.arange(3), roots, roots)
+                    Y[idx] = polarized_soc_block([mc.ci[i] for i in roots], self.z, S1)
+                continue
             if S1 == S2: # z_0 s_0
                 for I1, I2 in itertools.product(self.casscf_state_idx[S1],
                                                 self.casscf_state_idx[S2]):
@@ -605,7 +639,7 @@ class SISO():
 
 
 def solve_soc(matrix, method="cpu"):
-    if method == "gpu":
+    if method in ("gpu", "df_gpu"):
         from src.aimp_gpu import soc_eigh
         return soc_eigh(matrix)
     return np.linalg.eigh(matrix)

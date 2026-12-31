@@ -3,8 +3,8 @@ root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0,root)
 sys.path.insert(0,os.path.join(root,'AIMP-main'))
 sys.path.append(os.path.join(root,'vendor'))
-os.environ['AIMP_DEVICE'] = 'gpu'
-os.environ['AIMP_BATCH'] = '16'
+os.environ.setdefault('AIMP_DEVICE', 'gpu')
+os.environ.setdefault('AIMP_BATCH', '16')
 from src.AIMP3_DMET_SCEI import AIMPEnvLoader, AIMP_RHF, AIMP_RKS, AIMP_ROHF, AIMP_ROKS, AIMP_CAHF
 from src.pckit2 import OrganicPCLoader, PointChargeParams
 from src.EnvGenerator import XYZParser
@@ -23,6 +23,21 @@ import h5py
 import time
 
 Ha2eV = 27.211324570273
+
+# 4f/5d AVAS target (orbitals, electrons). roots[2S] counts spin-free states.
+title = "Ce"
+expected = (12, 1)
+roots = None
+spin_override = None  # None keeps the original cluster spin.
+
+# Eu2+ high-spin trial with eight octets:
+# title = "Eu"
+# expected = (12, 7)
+# roots = [0, 0, 0, 0, 0, 0, 0, 8]
+# spin_override = 7
+
+if title == "Eu" and roots is None:
+    raise ValueError("Specify Eu roots in the settings above before running CAS")
 
 workdir = "./"
 inputdir = workdir + "input.yaml"
@@ -74,8 +89,7 @@ except: PCPARAM = None
 # Load cluster molecule
 try: ecp = clusterdict["ecp"]
 except KeyError: ecp = {}
-try: spin = clusterdict["spin"]
-except KeyError: spin = 0
+spin = clusterdict.get("spin", 0) if spin_override is None else spin_override
 
 def aimp_calc(CLUS_MOL, scfdict, interpolation=False):
 
@@ -153,15 +167,11 @@ if inputdict["type"].upper() in ["GEO_OPT", "GEOM_OPT", "RELAX", "GEOMOPT", "ENE
 
 print()
 print("Enter to DMET procedure.")
-title = 'Ce'
-
-
-title = 'Ce'
-ncas, nelec, mo = myavas.avas(MF, ['Ce 4f','Ce 5d'], minao=CLUS_MOL._basis['Ce'], threshold=0.5, openshell_option=2)
+ncas, nelec, mo = myavas.avas(MF, [f'{title} 4f', f'{title} 5d'], minao=CLUS_MOL._basis[title], threshold=0.5, openshell_option=2)
 print("This is ncas", ncas)
 print("This is nelec", nelec)
-if (ncas, nelec) != (12, 1) and scfdict["calc"].upper() == 'ROHF':
-    print("Check Ce active space. Retry ROHF with minao.")
+if (ncas, nelec) != expected and scfdict["calc"].upper() == 'ROHF':
+    print(f"Check {title} active space. Retry ROHF with minao.")
     MF.max_cycle = 30
     MF.level_shift = 0.4
     MF.diis_space = 20
@@ -178,12 +188,12 @@ if (ncas, nelec) != (12, 1) and scfdict["calc"].upper() == 'ROHF':
         MF = newton.undo_soscf()
     if not MF.converged:
         raise RuntimeError("ROHF did not converge")
-    ncas, nelec, mo = myavas.avas(MF, ['Ce 4f','Ce 5d'], minao=CLUS_MOL._basis['Ce'], threshold=0.5, openshell_option=2)
+    ncas, nelec, mo = myavas.avas(MF, [f'{title} 4f', f'{title} 5d'], minao=CLUS_MOL._basis[title], threshold=0.5, openshell_option=2)
     print("AVAS", ncas, nelec)
-if (ncas, nelec) != (12, 1):
-    raise ValueError("Check Ce 4f/5d active space before CAS")
+if (ncas, nelec) != expected:
+    raise ValueError(f"{title} 4f/5d expected {expected}, AVAS returned {(ncas, nelec)}")
 t_program_start1 = time.perf_counter()
-mycas = sacasscf_mixer.sacasscf_mixer(MF, ncas, nelec)
+mycas = sacasscf_mixer.sacasscf_mixer(MF, ncas, nelec, statelis=roots)
 mycas.kernel(mo)
 print("type(MF.with_df_cderi)")
 print(type(MF.with_df._cderi))

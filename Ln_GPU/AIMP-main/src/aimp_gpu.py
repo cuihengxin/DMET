@@ -72,7 +72,12 @@ def cluster_jk(self, mol=None, dm=None, hermi=1, with_j=True, with_k=True, omega
         if getattr(self, "only_dfj", False) or getattr(fitted, "_cderi", None) is not None:
             from pyscf.df.df_jk import _DFHF
             return _DFHF.get_jk(self, mol, dm, hermi, with_j, with_k, omega)
-        df = DF(mol, auxbasis=fitted.auxbasis)
+        key = (cp.cuda.runtime.getDevice(), id(mol), repr(fitted.auxbasis),
+               mol._atm.tobytes(), mol._bas.tobytes(), mol._env.tobytes())
+        if getattr(fitted, "_aimp_df_key", None) != key:
+            fitted._aimp_df = DF(mol, auxbasis=fitted.auxbasis)
+            fitted._aimp_df_key = key
+        df = fitted._aimp_df
         j, k = df.get_jk(cp.asarray(dm), hermi=hermi, with_j=with_j, with_k=with_k,
                          omega=omega)
     else:
