@@ -358,7 +358,9 @@ class DFSSDMET(ssdmet.SSDMET):
         es_mf.get_hcore = lambda *args: self.es_int1e
         es_mf.get_ovlp = lambda *args: es_ovlp
         es_mf.with_df._cderi = self.es_cderi
-        if hasattr(self, "df_embedding_jk"):
+        if hasattr(self, "configure_embedded_scf"):
+            self.configure_embedded_scf(es_mf)
+        elif hasattr(self, "df_embedding_jk"):
             es_mf.get_jk = self.df_embedding_jk(es_mf.with_df)
 
         # assume we only perfrom ROHF-in-ROHF embedding
@@ -661,7 +663,7 @@ class DFNEVPT(NEVPT):
         
     def kernel(self):
         if os.environ.get("AIMP_DF_PT") == "gpu":
-            from src.df_pt_gpu import kernel
+            from .df_pt_gpu import kernel
             return kernel(self, DFNEVPT._cpu_kernel)
         return self._cpu_kernel()
 

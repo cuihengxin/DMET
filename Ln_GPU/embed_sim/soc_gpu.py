@@ -145,3 +145,31 @@ def full_soc_jk(mol, dm, batch_mb=384):
           f'H2D={transferred:.3f}s GPU JK={contracted:.3f}s '
           f'total={perf_counter()-start:.3f}s', flush=True)
     return result
+
+
+def amfi_blocks(packed, density):
+    """Contract atom-local SOC integrals in tiles over the first AO."""
+    import cupy as cp
+    n = len(density)
+    dm = cp.asarray(density)
+    packed = packed.reshape(3, n, n, -1)
+    i, j = cp.indices((n, n))
+    hi = cp.maximum(i, j)
+    index = hi * (hi + 1) // 2 + cp.minimum(i, j)
+    tile = max(1, (128 << 20) // (24 * n**3))
+    vj = cp.empty((3, n, n), dtype=cp.result_type(dm, packed.dtype))
+    vk = cp.empty_like(vj)
+    vk2 = cp.zeros_like(vj)
+    for start in range(0, n, tile):
+        block = slice(start, start + tile)
+        eri = cp.asarray(packed[:, block])[:, :, :, index]
+        vj[:, block] = cp.einsum('xijkl,kl->xij', eri, dm)
+        vk[:, block] = cp.einsum('xijkl,jk->xil', eri, dm)
+        vk2 += cp.einsum('xijkl,li->xkj', eri, dm[:, block])
+    return tuple(cp.asnumpy(v) for v in (vj, vk, vk2))
+
+
+def soc_eigh(matrix):
+    import cupy as cp
+    values, vectors = cp.linalg.eigh(cp.asarray(matrix))
+    return cp.asnumpy(values), cp.asnumpy(vectors)

@@ -1,0 +1,3 @@
+/gpfs/share/home/2501110357/.conda/envs/gpu-dmet-py311/lib/python3.11/site-packages/gpu4pyscf/pbc/df/df.py:120: UserWarning: PBC.df is currently experimental and subject to significant changes.
+  warnings.warn(
+Overwritten attributes  get_hcore get_ovlp  of <class 'pyscf.scf.rohf.ROHF'>

@@ -45,16 +45,32 @@ def environment_jk(mol, nsur, groups, densities, spin=None, batch_size=None):
     return cp.asnumpy(j), exchange[0] if spin is None else tuple(exchange)
 
 
+def point_potential(mol, coords, charges):
+    """Evaluate the electron/charge potential in Bohr on the device."""
+    import cupy as cp
+    from gpu4pyscf.gto.int3c1e import int1e_grids
+
+    coords = np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3)
+    charges = np.ascontiguousarray(charges, dtype=np.float64).reshape(-1)
+    if len(coords) != len(charges):
+        raise ValueError("Point charge count does not match coordinates")
+    if len(charges) == 0:
+        return np.zeros((mol.nao, mol.nao))
+    return -cp.asnumpy(int1e_grids(mol, coords, charges=charges))
+
+
 def enable_gpu_hf(mf):
     """Bind after density_fit builds its wrapper so its auxiliary basis survives."""
     from pyscf import scf
 
     mf.get_jk = cluster_jk.__get__(mf)
+
     def density_fit(self, auxbasis=None, with_df=None, only_dfj=False):
         fitted = scf.hf.SCF.density_fit(self, auxbasis=auxbasis, with_df=with_df,
                                         only_dfj=only_dfj)
         fitted.get_jk = cluster_jk.__get__(fitted)
         return fitted
+
     mf.density_fit = density_fit.__get__(mf)
 
 
@@ -86,113 +102,15 @@ def cluster_jk(self, mol=None, dm=None, hermi=1, with_j=True, with_k=True, omega
     return (None if j is None else cp.asnumpy(j),
             None if k is None else cp.asnumpy(k))
 
-
-def df_cas(mf, ncas, nelecas, *, optimize=False, auxbasis=None):
-    """Explicit density fitting. Preserve the embedded one-electron operator."""
-    import cupy as cp
-    from gpu4pyscf import scf
-    from gpu4pyscf.mcscf import DFCASCI, DFCASSCF
-
-    if not mf.converged:
-        raise ValueError("Converge SCF before CAS")
-    if np.ndim(mf.mo_coeff) != 2:
-        raise ValueError("A shared spatial orbital basis is required")
-    restricted = scf.hf.RHF(mf.mol)
-    restricted.mo_coeff = cp.asarray(mf.mo_coeff)
-    restricted.mo_energy = cp.asarray(mf.mo_energy)
-    restricted.mo_occ = cp.asarray(mf.mo_occ)
-    restricted.get_hcore = lambda mol=None: cp.asarray(mf.get_hcore(mol))
-    restricted.energy_nuc = mf.energy_nuc
-    solver = DFCASSCF if optimize else DFCASCI
-    return solver(restricted, ncas, nelecas, auxbasis=auxbasis)
-
-
-def embedded_eri(mol, orbitals):
-    """Exact real embedded (ij|kl) in PySCF s8 format, one AO pair density at a time."""
-    import cupy as cp
-    from gpu4pyscf.scf import jk
-    from pyscf import ao2mo
-
-    if np.iscomplexobj(orbitals):
-        raise TypeError("Complex embedding orbitals require a different ERI symmetry")
-    c = cp.asarray(orbitals, dtype=cp.float64)
-    n = c.shape[1]
-    p, q = cp.tril_indices(n)
-    eri = cp.empty((len(p), len(p)))
-    opt = jk._VHFOpt(mol).build()
-    for row, (i, j) in enumerate(zip(*np.tril_indices(n))):
-        d = cp.outer(c[:, i], c[:, j])
-        v = jk.get_j(mol, (d+d.T)*0.5, hermi=1, vhfopt=opt)
-        eri[row] = (c.T @ v @ c)[p, q]
-    return ao2mo.restore(8, cp.asnumpy(eri), n)
-
-
-def direct_casci(mf, ncas, nelecas):
-    from pyscf import mcscf, ao2mo
-
-    solver = mcscf.CASCI(mf, ncas, nelecas)
-    def active_integrals(mo_coeff=None):
-        coeff = solver.mo_coeff if mo_coeff is None else mo_coeff
-        if coeff.shape[1] != ncas:
-            coeff = coeff[:, solver.ncore:solver.ncore+ncas]
-        return ao2mo.restore(4, embedded_eri(mf.mol, coeff), ncas)
-    if use_pair_gpu(ncas):
-        solver.get_h2eff = active_integrals
-    return solver
-
-
-def point_potential(mol, coords, charges):
-    """Evaluate the electron/charge potential in Bohr on the device."""
-    import cupy as cp
-    from gpu4pyscf.gto.int3c1e import int1e_grids
-
-    coords = np.ascontiguousarray(coords, dtype=np.float64).reshape(-1, 3)
-    charges = np.ascontiguousarray(charges, dtype=np.float64).reshape(-1)
-    if len(coords) != len(charges):
-        raise ValueError("Point charge count does not match coordinates")
-    if len(charges) == 0:
-        return np.zeros((mol.nao, mol.nao))
-    return -cp.asnumpy(int1e_grids(mol, coords, charges=charges))
-
-
-
-def one_electron_roots(h1, nroots, ecore=0.0):
-    """Exact CAS(1,n) in the single alpha determinant basis."""
-    import cupy as cp
-    if not 1 <= nroots <= len(h1):
-        raise ValueError("Invalid number of one-electron roots")
-    energies, vectors = cp.linalg.eigh(cp.asarray(h1))
-    return cp.asnumpy(energies[:nroots]) + ecore, cp.asnumpy(vectors[:, :nroots])
-
-
-def amfi_blocks(packed, density):
-    """Contract atom-local SOC integrals in tiles over the first AO."""
-    import cupy as cp
-    n = len(density)
-    dm = cp.asarray(density)
-    packed = packed.reshape(3, n, n, -1)
-    i, j = cp.indices((n, n))
-    hi = cp.maximum(i, j)
-    index = hi * (hi + 1) // 2 + cp.minimum(i, j)
-    tile = max(1, (128 << 20) // (24 * n**3))
-    vj = cp.empty((3, n, n), dtype=cp.result_type(dm, packed.dtype))
-    vk = cp.empty_like(vj)
-    vk2 = cp.zeros_like(vj)
-    for start in range(0, n, tile):
-        block = slice(start, start + tile)
-        eri = cp.asarray(packed[:, block])[:, :, :, index]
-        vj[:, block] = cp.einsum('xijkl,kl->xij', eri, dm)
-        vk[:, block] = cp.einsum('xijkl,jk->xil', eri, dm)
-        vk2 += cp.einsum('xijkl,li->xkj', eri, dm[:, block])
-    return tuple(cp.asnumpy(v) for v in (vj, vk, vk2))
-
-
-def soc_eigh(matrix):
-    import cupy as cp
-    values, vectors = cp.linalg.eigh(cp.asarray(matrix))
-    return cp.asnumpy(values), cp.asnumpy(vectors)
-
-def use_pair_gpu(norb):
-    """Exact pairwise Coulomb builds are expensive for larger spaces."""
-    import os
-    return os.getenv("AIMP_ERI_DEVICE", "gpu" if norb < 12 else "cpu") == "gpu"
+def __getattr__(name):
+    """Load legacy solver names only when requested by older scripts."""
+    if name in ('df_cas', 'direct_casci', 'one_electron_roots'):
+        from embed_sim import cas_gpu
+        return getattr(cas_gpu, name)
+    if name in ('embedded_eri', 'use_pair_gpu'):
+        from embed_sim import eri_gpu
+        return getattr(eri_gpu, name)
+    if name in ('amfi_blocks', 'soc_eigh'):
+        from embed_sim import soc_gpu
+        return getattr(soc_gpu, name)
+    raise AttributeError(name)

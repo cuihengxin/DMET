@@ -284,7 +284,7 @@ class SISO():
                 shls_slice = (bas_start,bas_end,bas_start,bas_end,bas_start,bas_end,bas_start,bas_end)
                 p1vxp1 = self.mol.intor('int2e_p1vxp1', comp=3, aosym='s2kl', shls_slice=shls_slice)
                 if self.soc_method == "gpu":
-                    from src.aimp_gpu import amfi_blocks
+                    from .soc_gpu import amfi_blocks
                     block = slice(ao_start, ao_end)
                     vj[:, block, block], vk[:, block, block], vk2[:, block, block] = amfi_blocks(
                         p1vxp1, sodm1[block, block])
@@ -640,6 +640,6 @@ class SISO():
 
 def solve_soc(matrix, method="cpu"):
     if method in ("gpu", "df_gpu"):
-        from src.aimp_gpu import soc_eigh
+        from .soc_gpu import soc_eigh
         return soc_eigh(matrix)
     return np.linalg.eigh(matrix)

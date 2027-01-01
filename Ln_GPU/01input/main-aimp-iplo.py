@@ -1,14 +1,20 @@
 import sys, os
-sys.path.insert(0,'/data/home/cuihx/04Ln_doped/DMET/AIMP-main')
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0,root)
+sys.path.insert(0,os.path.join(root,'AIMP-main'))
+sys.path.append(os.path.join(root,'vendor'))
+os.environ.setdefault('AIMP_DEVICE', 'gpu')
+os.environ.setdefault('AIMP_BATCH', '16')
 from src.AIMP3_DMET_SCEI import AIMPEnvLoader, AIMP_RHF, AIMP_RKS, AIMP_ROHF, AIMP_ROKS, AIMP_CAHF
 from src.pckit2 import OrganicPCLoader, PointChargeParams
 from src.EnvGenerator import XYZParser
 from pyscf import gto, lib, scf, ao2mo, lo
 from pyscf.lib import chkfile
 from pyscf.lib import logger
-import yaml, getopt
+import yaml, argparse
 import numpy as np
-from embed_sim import cahf, rdiis, siso
+from embed_sim import cahf, rdiis, siso, gpu as sacasscf_mixer
+from embed_sim.dmet_gpu import GPUDFSSDMET
 import basis_set_exchange as bse
 from functools import reduce
 from pyscf.tools import molden
@@ -18,6 +24,9 @@ import time
 
 Ha2eV = 27.211324570273
 
+parser = argparse.ArgumentParser()
+parser.add_argument('-i', default='.')
+os.chdir(parser.parse_args().i)
 workdir = "./"
 inputdir = workdir + "input.yaml"
 with open(inputdir, 'r') as f:
@@ -77,9 +86,9 @@ def aimp_calc(CLUS_MOL, scfdict, interpolation=False):
     print(scftype)
 
     if scftype in ['HF', 'RHF', 'TDHF', 'TDAHF']:
-        MF = AIMP_RHF(CLUS_MOL, AIMP_LOADER)
+        MF = sacasscf_mixer.density_fit(AIMP_RHF(CLUS_MOL, AIMP_LOADER))
     elif scftype in ['ROHF']:
-        MF = AIMP_ROHF(CLUS_MOL, AIMP_LOADER).density_fit()
+        MF = sacasscf_mixer.density_fit(AIMP_ROHF(CLUS_MOL, AIMP_LOADER))
     elif scftype in ['CAHF']:
         MF = AIMP_CAHF(CLUS_MOL, AIMP_LOADER).x2c().density_fit()
     elif scftype in ['DFT', 'KS', 'RKS', 'TDDFT', 'TDKS']:
@@ -93,6 +102,8 @@ def aimp_calc(CLUS_MOL, scfdict, interpolation=False):
     else:
         raise NotImplementedError("Other tags have not been implemented yet!")
 
+    if not getattr(MF, "with_df", None):
+        raise ValueError("GPU DF-DMET requires a density-fitted reference")
     if PCPARAM is not None: MF.addPCParam2(PCPARAM)
     MF.set_orthoreg_param(orthoreg)
 
@@ -119,9 +130,10 @@ if inputdict["type"].upper() in ["GEO_OPT", "GEOM_OPT", "RELAX", "GEOMOPT", "ENE
     #MF.diis = rdiis.RDIIS(rdiis_prop='dS', imp_idx=CLUS_MOL.search_ao_label(['Ce.*']),power=0.2)
     # rdiis.tag_rdiis_(MF,reg='dS',imp_inds=CLUS_MOL.search_ao_label(['Ce.*']),power=0.2)
     MF.max_cycle = 3000
-    MF.conv_tol = 1e-07
-    #MF.level_shift = 2
-    if os.path.exists(MF.chkfile):
+    MF.conv_tol = 1e-7
+    hcore = MF.get_hcore()
+    MF.get_hcore = lambda mol=None: hcore
+    if MF.chkfile and os.path.exists(MF.chkfile):
         print("Load from chk file.")
         MF.init_guess = 'chk'
         scfdat = chkfile.load(MF.chkfile,'scf')
@@ -129,9 +141,7 @@ if inputdict["type"].upper() in ["GEO_OPT", "GEOM_OPT", "RELAX", "GEOMOPT", "ENE
         MF.mo_coeff = scfdat['mo_coeff']
         MF.mo_occ = scfdat['mo_occ']
         MF.mo_energy = scfdat['mo_energy']
-        hcore = MF.get_hcore()
-        MF.get_hcore = lambda *args: hcore
-        #MF.kernel()
+        MF.kernel(MF.make_rdm1())
     else:
         MF.init_guess = 'atom'
         print()
@@ -140,35 +150,22 @@ if inputdict["type"].upper() in ["GEO_OPT", "GEOM_OPT", "RELAX", "GEOMOPT", "ENE
 
 print()
 print("Enter to AO-DMET procedure.")
+if not MF.converged:
+    raise RuntimeError("Unconverged cluster SCF")
 title = 'Ce'
 
 imp_inds = CLUS_MOL.search_ao_label(['Ce.*'])
 thres = 1e-12
 
-from embed_sim import ssdmet, sacasscf_mixer, siso
-mydmet = ssdmet.SSDMET(MF, title=title, imp_idx=imp_inds, threshold=thres, es_natorb=False).density_fit()
-#mydmet.readmp2 = False
-mydmet.build(restore_imp = True)
-#es_mf = mydmet.ROHF()
-#es_mf.kernel(mydmet.es_dm)
+mydmet = GPUDFSSDMET(MF, title=title, imp_idx=imp_inds, threshold=thres, es_natorb=False, with_df=MF.with_df)
+mydmet.build(restore_imp=True)
 es_mf = mydmet.es_mf
-
-'''
-from pyscf.tools import molden
-with open(mydmet.title+' imp_rohf_orbs.molden', 'w')as f1:
-    molden.header(MF.mol, f1)
-    molden.orbital_coeff(MF.mol, f1, mydmet.es_orb @ es_mf.mo_coeff, ene=es_mf.mo_energy, occ=es_mf.mo_occ)
-
-
-'''
-#ncas, nelec, es_mo = mydmet.avas(['Ce 4f','Ce 5d'], minao=CLUS_MOL._basis['Ce'], threshold=0.5, openshell_option=3)
-
-title = 'Ce'
+if not es_mf.converged:
+    raise RuntimeError("Unconverged embedded SCF")
+print("DMET dimensions", CLUS_MOL.nao, "->", mydmet.nes)
 ncas, nelec, es_mo = mydmet.avas(['Ce 4f','Ce 5d'], minao=CLUS_MOL._basis['Ce'], threshold=0.5, openshell_option=2)
-print("This is ncas", ncas)
-print("This is nelec", nelec)
-ncas=12
-nelec=1
+if (ncas, nelec) != (12, 1):
+    raise ValueError(f"Ce 4f/5d expected (12, 1), AVAS returned {(ncas, nelec)}")
 
 t_program_start1 = time.perf_counter()
 es_cas = sacasscf_mixer.sacasscf_mixer(es_mf, ncas, nelec)
@@ -189,7 +186,7 @@ np.savetxt(mydmet.title+'_opt.txt',(es_cas.fcisolver.e_states-np.min(es_cas.fcis
 t_program_end2 = time.perf_counter()
 
 total_cas = mydmet.total_cas(es_cas)
-mysiso = siso.SISO(title, total_cas, verbose=6)
+mysiso = siso.SISO(title, total_cas, verbose=6, soc_method="df_gpu")
 mysiso.kernel()
 
 total_time1 = t_program_end1 - t_program_start1

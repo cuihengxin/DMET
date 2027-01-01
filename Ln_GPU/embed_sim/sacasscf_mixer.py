@@ -128,8 +128,8 @@ def sacasscf_nevpt2_casci_ver(mc):
             use_gpu = (os.getenv("AIMP_DEVICE", "gpu") == "gpu"
                        and not isinstance(mc, _DFCAS) and mc.mol.nbas > 0)
             if use_gpu:
-                from src.aimp_gpu import direct_casci
-                from src import nevpt_gpu
+                from .cas_gpu import direct_casci
+                from . import nevpt_gpu
                 mc_ci = direct_casci(mc._scf, mc.ncas, mc.nelecas)
             else:
                 mc_ci = mcscf.CASCI(mc._scf, mc.ncas, mc.nelecas)

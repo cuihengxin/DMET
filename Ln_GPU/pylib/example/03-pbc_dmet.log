@@ -1,0 +1,500 @@
+#INFO: **** input file is /gpfs/share/home/2501110357/02pyscf_lizw/pylib/example/03-pbc_dmet.py ****
+# Copyright 2026 The PySCF Developers. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import numpy as np
+from pyscf.pbc import gto
+from pyscf import mcscf
+from gpu4pyscf.pbc.scf import rohf
+from mydmet.pbc import dmet
+
+atom = '''
+    Co        0.00000000        0.00000000        0.00000000
+    Mg        0.00000000        2.10700011        2.10700011
+    Mg        2.10700011        0.00000000        2.10700011
+    Mg        2.10700011        2.10700011        0.00000000
+    O         2.10700011        2.10700011        2.10700011
+    O         2.10700011        0.00000000        0.00000000
+    O         0.00000000        2.10700011        0.00000000
+    O         0.00000000        0.00000000        2.10700011
+'''
+
+cell = gto.Cell(
+    atom = atom,
+    a = np.eye(3)*4.214,
+    unit = 'A',
+    basis = 'gth-dzvp-molopt-sr',
+    pseudo = ' gth-hf-rev',
+    spin = 3,
+    verbose = 4,
+)
+mf = rohf.ROHF(cell, exxdiv=None).density_fit()
+mf.init_guess = 'atom'
+mf.level_shift = 0.2
+mf.conv_tol = 1e-8
+mf.max_cycle = 100
+mf.kernel()
+
+dmet_GPU = dmet.DMET(mf, 0, orth='lowdin')                           # Select the orbitals on Co after Lowdin orthogonalization as impurity
+dmet_GPU = dmet.DMET(mf, 'Co.*', orth='lowdin')                      # See also pyscf.gto.mole.search_ao_label
+# dmet_GPU = dmet.DMET(mf, ['Co.*', 'S.*'], orth='lowdin')
+es_mf = dmet_GPU.kernel()
+
+print('E diff = ', dmet_GPU.e_tot - mf.e_tot)
+
+es_cas = mcscf.CASCI(es_mf, 5, 7)                                    # High-level solver
+es_cas.verbose = 4
+es_cas.kernel()
+
+print('E dmet-casci = ', es_cas.e_tot + dmet_GPU.e_core + dmet_GPU.e_nuc)
+
+# AO-DMET
+dmet_GPU = dmet.AODMET(mf, 'Co.*')
+es_mf = dmet_GPU.kernel()
+
+print('E diff = ', dmet_GPU.e_tot - mf.e_tot)
+
+es_cas = mcscf.CASCI(es_mf, 5, 7)
+es_cas.verbose = 4
+es_cas.kernel()
+
+print('E aodmet-casci = ', es_cas.e_tot + dmet_GPU.e_core + dmet_GPU.e_nuc)
+#INFO: ******************** input file end ********************
+
+
+System: uname_result(system='Linux', node='gpu05.hpc.pku.edu.cn', release='3.10.0-693.el7.x86_64', version='#1 SMP Tue Aug 22 21:09:27 UTC 2017', machine='x86_64')  Threads 4
+Python 3.11.13 (main, Jun  5 2025, 13:12:00) [GCC 11.2.0]
+numpy 2.2.6  scipy 1.16.3  h5py 3.14.0
+Date: Fri Dec 11 16:22:23 2026
+PySCF version 2.15.1
+PySCF path  /gpfs/share/home/2501110357/.conda/envs/gpu-dmet-py311/lib/python3.11/site-packages/pyscf/__init__.py
+CUDA Environment
+    CuPy 13.4.1
+    CUDA Path /gpfs/share/software/cuda/cuda-12.4
+    CUDA Build Version 12080
+    CUDA Driver Version 12040
+    CUDA Runtime Version 12080
+CUDA toolkit
+    cuSolver (11, 6, 1)
+    cuBLAS 120405
+    cuTENSOR 20200
+Device info
+    Device name b'Tesla V100-SXM2-16GB'
+    Device global memory 15.77 GB
+    CuPy memory fraction 0.9
+    Num. Devices 1
+GPU4PySCF 1.9.2
+GPU4PySCF path  /gpfs/share/home/2501110357/.conda/envs/gpu-dmet-py311/lib/python3.11/site-packages/gpu4pyscf
+
+[ENV] PYSCF_TMPDIR /gpfs/share/home/2501110357/scratch
+[CONFIG] conf_file None
+[INPUT] verbose = 4
+[INPUT] num. atoms = 8
+[INPUT] num. electrons = 71
+[INPUT] charge = 0
+[INPUT] spin (= nelec alpha-beta = 2S) = 3
+[INPUT] symmetry False subgroup None
+[INPUT] Mole.unit = A
+[INPUT] Symbol           X                Y                Z      unit          X                Y                Z       unit  Magmom
+[INPUT]  1 Co     0.000000000000   0.000000000000   0.000000000000 AA    0.000000000000   0.000000000000   0.000000000000 Bohr   0.0
+[INPUT]  2 Mg     0.000000000000   2.107000110000   2.107000110000 AA    0.000000000000   3.981653152328   3.981653152328 Bohr   0.0
+[INPUT]  3 Mg     2.107000110000   0.000000000000   2.107000110000 AA    3.981653152328   0.000000000000   3.981653152328 Bohr   0.0
+[INPUT]  4 Mg     2.107000110000   2.107000110000   0.000000000000 AA    3.981653152328   3.981653152328   0.000000000000 Bohr   0.0
+[INPUT]  5 O      2.107000110000   2.107000110000   2.107000110000 AA    3.981653152328   3.981653152328   3.981653152328 Bohr   0.0
+[INPUT]  6 O      2.107000110000   0.000000000000   0.000000000000 AA    3.981653152328   0.000000000000   0.000000000000 Bohr   0.0
+[INPUT]  7 O      0.000000000000   2.107000110000   0.000000000000 AA    0.000000000000   3.981653152328   0.000000000000 Bohr   0.0
+[INPUT]  8 O      0.000000000000   0.000000000000   2.107000110000 AA    0.000000000000   0.000000000000   3.981653152328 Bohr   0.0
+
+nuclear repulsion = -244.225365476399
+number of shells = 22
+number of NR pGTOs = 360
+number of NR cGTOs = 105
+basis = gth-dzvp-molopt-sr
+ecp = {}
+CPU time:         1.63
+lattice vectors  a1 [7.963305889, 0.000000000, 0.000000000]
+                 a2 [0.000000000, 7.963305889, 0.000000000]
+                 a3 [0.000000000, 0.000000000, 7.963305889]
+dimension = 3
+low_dim_ft_type = None
+Cell volume = 504.987
+rcut = 29.927093760901222 (nimgs = [4 4 4])
+precision = 1e-08
+pseudo =  gth-hf-rev
+ke_cutoff = 2911.9173540931365
+    = [195 195 195] mesh (7414875 PWs)
+
+
+******** <class 'gpu4pyscf.pbc.scf.rohf.ROHF'> ********
+method = ROHF
+initial guess = atom
+damping factor = None
+level_shift factor = 0.2
+DIIS = <class 'gpu4pyscf.scf.diis.CDIIS'>
+diis_start_cycle = 1
+diis_space = 8
+diis_damp = 0
+SCF conv_tol = 1e-08
+SCF conv_tol_grad = None
+SCF max_cycles = 100
+direct_scf = True
+direct_scf_tol = 1e-13
+******** PBC SCF flags ********
+Exchange divergence treatment (exxdiv) = None
+DF object = <gpu4pyscf.pbc.df.df.GDF object at 0x2b896d1fcd10>
+number of electrons per cell  alpha = 37 beta = 34
+Set gradient conv threshold to 0.0001
+Initial guess from atom
+Spherically averaged atomic HF for {'Mg', 'Co', 'O'}
+
+
+******** <class 'pyscf.scf.atom_hf_pp.AtomSCFPP'> ********
+method = AtomSCFPP
+initial guess = minao
+damping factor = 0
+level_shift factor = 0
+DIIS = <class 'pyscf.scf.diis.CDIIS'>
+diis_start_cycle = 1
+diis_space = 8
+diis_damp = 0
+SCF conv_tol = 1e-09
+SCF conv_tol_grad = None
+SCF max_cycles = 50
+direct_scf = True
+direct_scf_tol = 1e-13
+chkfile to save SCF result = /gpfs/share/home/2501110357/scratch/tmp9ai8ut8o
+max_memory 4000 MB (current use 400 MB)
+atom = Co
+Set gradient conv threshold to 3.16228e-05
+Initial guess from minao.
+tot grids = 20904
+init E= -142.374680887711
+cycle= 1 E= -141.574729359696  delta_E=  0.8  |g|=    0  |ddm|= 1.82
+cycle= 2 E= -141.448323704429  delta_E= 0.126  |g|=    0  |ddm|= 2.53
+cycle= 3 E= -142.676659586581  delta_E= -1.23  |g|=    0  |ddm|= 1.65
+cycle= 4 E= -142.71641080026  delta_E= -0.0398  |g|=    0  |ddm|= 0.24
+cycle= 5 E= -142.716549846913  delta_E= -0.000139  |g|=    0  |ddm|= 0.0103
+cycle= 6 E= -142.716558283546  delta_E= -8.44e-06  |g|=    0  |ddm|= 0.0029
+cycle= 7 E= -142.716558411092  delta_E= -1.28e-07  |g|=    0  |ddm|= 0.00052
+cycle= 8 E= -142.71655841916  delta_E= -8.07e-09  |g|=    0  |ddm|= 8.82e-05
+cycle= 9 E= -142.716558419277  delta_E= -1.17e-10  |g|=    0  |ddm|= 6.56e-06
+Extra cycle  E= -142.716558419178  delta_E= 9.89e-11  |g|=    0  |ddm|= 2.23e-05
+Atomic HF for atom  Co  converged. SCF energy = -142.716558419178
+
+
+
+******** <class 'pyscf.scf.atom_hf_pp.AtomSCFPP'> ********
+method = AtomSCFPP
+initial guess = minao
+damping factor = 0
+level_shift factor = 0
+DIIS = <class 'pyscf.scf.diis.CDIIS'>
+diis_start_cycle = 1
+diis_space = 8
+diis_damp = 0
+SCF conv_tol = 1e-09
+SCF conv_tol_grad = None
+SCF max_cycles = 50
+direct_scf = True
+direct_scf_tol = 1e-13
+chkfile to save SCF result = /gpfs/share/home/2501110357/scratch/tmp6g4dxquv
+max_memory 4000 MB (current use 422 MB)
+atom = Mg
+Set gradient conv threshold to 3.16228e-05
+Initial guess from minao.
+tot grids = 18584
+init E= -63.0349764941519
+cycle= 1 E= -63.0446185546899  delta_E= -0.00964  |g|=    0  |ddm|= 0.204
+cycle= 2 E= -63.0451053530739  delta_E= -0.000487  |g|=    0  |ddm|= 0.0491
+cycle= 3 E= -63.0451333931373  delta_E= -2.8e-05  |g|=    0  |ddm|= 0.0148
+cycle= 4 E= -63.0451333962574  delta_E= -3.12e-09  |g|=    0  |ddm|= 0.000122
+cycle= 5 E= -63.0451333962593  delta_E= -1.9e-12  |g|=    0  |ddm|= 3.9e-06
+Extra cycle  E= -63.0451333962593  delta_E= 2.13e-14  |g|=    0  |ddm|= 1.72e-08
+Atomic HF for atom  Mg  converged. SCF energy = -63.0451333962593
+
+
+
+******** <class 'pyscf.scf.atom_hf_pp.AtomSCFPP'> ********
+method = AtomSCFPP
+initial guess = minao
+damping factor = 0
+level_shift factor = 0
+DIIS = <class 'pyscf.scf.diis.CDIIS'>
+diis_start_cycle = 1
+diis_space = 8
+diis_damp = 0
+SCF conv_tol = 1e-09
+SCF conv_tol_grad = None
+SCF max_cycles = 50
+direct_scf = True
+direct_scf_tol = 1e-13
+chkfile to save SCF result = /gpfs/share/home/2501110357/scratch/tmpl9nsn94j
+max_memory 4000 MB (current use 428 MB)
+atom = O
+Set gradient conv threshold to 3.16228e-05
+Initial guess from minao.
+tot grids = 14088
+init E= -15.1321942825791
+cycle= 1 E= -15.1409251411857  delta_E= -0.00873  |g|=    0  |ddm|= 0.313
+cycle= 2 E= -15.1424077043366  delta_E= -0.00148  |g|=    0  |ddm|= 0.13
+cycle= 3 E= -15.1427538308337  delta_E= -0.000346  |g|=    0  |ddm|= 0.0416
+cycle= 4 E= -15.1427548940274  delta_E= -1.06e-06  |g|=    0  |ddm|= 0.00253
+cycle= 5 E= -15.1427548940322  delta_E= -4.8e-12  |g|=    0  |ddm|= 3.54e-06
+Extra cycle  E= -15.142754894033  delta_E= -8.14e-13  |g|=    0  |ddm|= 2.49e-06
+Atomic HF for atom  O  converged. SCF energy = -15.142754894033
+
+
+
+******** <class 'gpu4pyscf.pbc.df.df.GDF'> ********
+auxbasis = None
+exp_to_discard = None
+is_gamma_point = True
+ETB for Mg: l = 0, exps = 0.11885650627 * 2^n , n = 0..9
+ETB for Mg: l = 1, exps = 0.11885650627 * 2^n , n = 0..9
+ETB for Mg: l = 2, exps = 0.11885650627 * 2^n , n = 0..9
+ETB for Co: l = 0, exps = 0.191680351448 * 2^n , n = 0..6
+ETB for Co: l = 1, exps = 0.191680351448 * 2^n , n = 0..6
+ETB for Co: l = 2, exps = 0.191680351448 * 2^n , n = 0..6
+ETB for Co: l = 3, exps = 0.191680351448 * 2^n , n = 0..6
+ETB for Co: l = 4, exps = 0.191680351448 * 2^n , n = 0..6
+ETB for Co: l = 5, exps = 0.191680351448 * 2^n , n = 0..6
+ETB for Co: l = 6, exps = 0.191680351448 * 2^n , n = 0..6
+ETB for O: l = 0, exps = 0.32498323008 * 2^n , n = 0..6
+ETB for O: l = 1, exps = 0.32498323008 * 2^n , n = 0..6
+ETB for O: l = 2, exps = 0.32498323008 * 2^n , n = 0..6
+ETB for O: l = 3, exps = 0.32498323008 * 2^n , n = 0..6
+ETB for O: l = 4, exps = 0.32498323008 * 2^n , n = 0..6
+
+WARN: Even tempered Gaussians are generated as DF auxbasis for  Mg Co O
+
+Drop 0 primitive fitting functions
+make aux basis, num shells = 279, num cGTOs = 1313
+auxcell.rcut 17.845232263774747
+Requires 0.0599938 GB mapped memory on host
+init E= -381.093646609892
+  HOMO = 0.426031430886615  LUMO = 0.565148333708569  gap/eV = 3.78556
+cycle= 1 E= -379.898841056931  delta_E= 1.19  |g|= 3.88  |ddm|= 3.77
+
+WARN: HOMO 1.15795763490117 >= LUMO 1.15795763482047
+
+cycle= 2 E= -360.672492744515  delta_E= 19.2  |g|= 7.92  |ddm|= 25.6
+  HOMO = 0.699184756569802  LUMO = 0.744285826881713  gap/eV = 1.22726
+cycle= 3 E= -383.358205234033  delta_E= -22.7  |g|= 1.11  |ddm|= 25.7
+  HOMO = 0.810204150804047  LUMO = 0.928216970104297  gap/eV = 3.21129
+cycle= 4 E= -383.480007844234  delta_E= -0.122  |g|= 0.736  |ddm|= 0.533
+  HOMO = 0.763635106181301  LUMO = 0.931002555280501  gap/eV = 4.55430
+cycle= 5 E= -383.531884456396  delta_E= -0.0519  |g|= 0.498  |ddm|= 0.274
+  HOMO = 0.6973600309396  LUMO = 0.93029924860461  gap/eV = 6.33860
+cycle= 6 E= -383.574994945197  delta_E= -0.0431  |g|= 0.137  |ddm|= 0.371
+  HOMO = 0.687100664735246  LUMO = 0.930026536074136  gap/eV = 6.61035
+cycle= 7 E= -383.578663732243  delta_E= -0.00367  |g|= 0.0292  |ddm|= 0.212
+  HOMO = 0.689326316013321  LUMO = 0.929927073720625  gap/eV = 6.54708
+cycle= 8 E= -383.579742440754  delta_E= -0.00108  |g|= 0.0135  |ddm|= 0.105
+  HOMO = 0.693276884400498  LUMO = 0.929154975293211  gap/eV = 6.41857
+cycle= 9 E= -383.579816757409  delta_E= -7.43e-05  |g|= 0.00832  |ddm|= 0.0179
+  HOMO = 0.694786337539455  LUMO = 0.92915186145602  gap/eV = 6.37741
+cycle= 10 E= -383.579882760825  delta_E= -6.6e-05  |g|= 0.00401  |ddm|= 0.0185
+  HOMO = 0.695027494791792  LUMO = 0.929183357354832  gap/eV = 6.37171
+cycle= 11 E= -383.579933525542  delta_E= -5.08e-05  |g|= 0.00394  |ddm|= 0.0111
+  HOMO = 0.695232834679905  LUMO = 0.929145551102243  gap/eV = 6.36509
+cycle= 12 E= -383.57980177522  delta_E= 0.000132  |g|= 0.00406  |ddm|= 0.0308
+  HOMO = 0.695320325599456  LUMO = 0.929169746133214  gap/eV = 6.36337
+cycle= 13 E= -383.579695046851  delta_E= 0.000107  |g|= 0.00339  |ddm|= 0.032
+  HOMO = 0.695377671108743  LUMO = 0.929173566378594  gap/eV = 6.36191
+cycle= 14 E= -383.579596845581  delta_E= 9.82e-05  |g|= 0.00276  |ddm|= 0.0475
+  HOMO = 0.69533139491047  LUMO = 0.929209792088008  gap/eV = 6.36416
+cycle= 15 E= -383.579575782132  delta_E= 2.11e-05  |g|= 0.00154  |ddm|= 0.0255
+  HOMO = 0.695275421182087  LUMO = 0.929208614475008  gap/eV = 6.36565
+cycle= 16 E= -383.57957475874  delta_E= 1.02e-06  |g|= 0.00069  |ddm|= 0.0093
+  HOMO = 0.695294979515714  LUMO = 0.929206886946789  gap/eV = 6.36507
+cycle= 17 E= -383.579575043294  delta_E= -2.85e-07  |g|= 0.000387  |ddm|= 0.00397
+  HOMO = 0.695293450652668  LUMO = 0.929206443428801  gap/eV = 6.36510
+cycle= 18 E= -383.57957557437  delta_E= -5.31e-07  |g|= 0.000294  |ddm|= 0.00208
+  HOMO = 0.695322526597895  LUMO = 0.929206564990247  gap/eV = 6.36431
+cycle= 19 E= -383.579576161621  delta_E= -5.87e-07  |g|= 0.000251  |ddm|= 0.0021
+  HOMO = 0.695290002722853  LUMO = 0.929206173797425  gap/eV = 6.36518
+cycle= 20 E= -383.579576730446  delta_E= -5.69e-07  |g|= 0.000197  |ddm|= 0.0022
+  HOMO = 0.695303010186525  LUMO = 0.92920596163733  gap/eV = 6.36482
+cycle= 21 E= -383.579577251202  delta_E= -5.21e-07  |g|= 0.000165  |ddm|= 0.00245
+  HOMO = 0.695301815181763  LUMO = 0.929206053821575  gap/eV = 6.36486
+cycle= 22 E= -383.579577621718  delta_E= -3.71e-07  |g|= 0.00015  |ddm|= 0.00221
+  HOMO = 0.695297587707803  LUMO = 0.929206242331367  gap/eV = 6.36498
+cycle= 23 E= -383.579577931395  delta_E= -3.1e-07  |g|= 0.000104  |ddm|= 0.00232
+  HOMO = 0.695302184513894  LUMO = 0.929206218171379  gap/eV = 6.36485
+cycle= 24 E= -383.579578115755  delta_E= -1.84e-07  |g|= 7.73e-05  |ddm|= 0.00205
+  HOMO = 0.695302137245689  LUMO = 0.929206032177738  gap/eV = 6.36485
+cycle= 25 E= -383.579578180022  delta_E= -6.43e-08  |g|= 5.82e-05  |ddm|= 0.00099
+  HOMO = 0.695300650442912  LUMO = 0.929206209961967  gap/eV = 6.36489
+cycle= 26 E= -383.579578226831  delta_E= -4.68e-08  |g|= 4.81e-05  |ddm|= 0.000958
+  HOMO = 0.695300696992254  LUMO = 0.929206200115919  gap/eV = 6.36489
+cycle= 27 E= -383.579578252853  delta_E= -2.6e-08  |g|= 4.07e-05  |ddm|= 0.000635
+  HOMO = 0.695299267900715  LUMO = 0.929206153066971  gap/eV = 6.36493
+cycle= 28 E= -383.579578263719  delta_E= -1.09e-08  |g|= 3.94e-05  |ddm|= 0.000266
+  HOMO = 0.695300387045085  LUMO = 0.929206151677763  gap/eV = 6.36490
+cycle= 29 E= -383.579578266287  delta_E= -2.57e-09  |g|= 4.23e-05  |ddm|= 5.6e-05
+  HOMO = 0.59530011245277  LUMO = 0.729206135534907  gap/eV = 3.64377
+Extra cycle  E= -383.57957827904  delta_E= -1.28e-08  |g|= 5.2e-05  |ddm|= 0.000255
+converged SCF energy = -383.57957827904
+
+******** <class 'mydmet.pbc.dmet.DMET'> ********
+low-level SCF = ROHF
+orth = lowdin
+threshold = 1e-10
+nimp = 26
+nenv = 79
+max_memory 4000 MB (current use 973 MB)
+
+number of impurity orbitals = 26
+number of bath orbitals = 25
+number of embedded cluster orbitals = 51
+number of frozen core orbitals = 12
+number of frozen virtual orbitals = 42
+number of frozen orbitals = 54
+
+
+******** <class 'pyscf.scf.rohf.ROHF'> ********
+method = ROHF
+initial guess = minao
+damping factor = 0
+level_shift factor = 0.2
+DIIS = <class 'pyscf.scf.diis.CDIIS'>
+diis_start_cycle = 1
+diis_space = 8
+diis_damp = 0
+SCF conv_tol = 1e-08
+SCF conv_tol_grad = None
+SCF max_cycles = 100
+direct_scf = True
+direct_scf_tol = 1e-13
+chkfile to save SCF result = /gpfs/share/home/2501110357/scratch/tmpt_bv27ku
+max_memory 4000 MB (current use 1011 MB)
+num. doubly occ = 22  num. singly occ = 3
+Set gradient conv threshold to 0.0001
+init E= -92.4934981576625
+  HOMO = 0.695299910266965  LUMO = 1.19983067214649  gap/eV = 13.72898
+cycle= 1 E= -92.493498168843  delta_E= -1.12e-08  |g|= 5.33e-05  |ddm|= 0.000199
+  HOMO = 0.695300237359351  LUMO = 1.19983075757789  gap/eV = 13.72897
+cycle= 2 E= -92.4934981822578  delta_E= -1.34e-08  |g|= 5.84e-05  |ddm|= 0.000221
+  HOMO = 0.695300125906994  LUMO = 1.19983073536177  gap/eV = 13.72898
+cycle= 3 E= -92.4934981908169  delta_E= -8.56e-09  |g|= 6.11e-05  |ddm|= 0.000118
+  HOMO = 0.595299964089727  LUMO = 0.999830704678093  gap/eV = 11.00784
+Extra cycle  E= -92.4934982143284  delta_E= -2.35e-08  |g|= 9e-05  |ddm|= 0.000399
+converged SCF energy = -92.4934982143284
+
+E(es-mf) = -92.4934982143284  E(core) = -46.8607146449774  E(nuc) = -244.225365476
+E = -383.579578335705  E - E(mf) = -5.6665272e-08
+E diff =  -5.666527158609824e-08
+
+******** <class 'pyscf.mcscf.casci.CASCI'> ********
+CAS (5e+2e, 5o), ncore = 20, nvir = 26
+natorb = False
+canonicalization = True
+sorting_mo_energy = False
+max_memory 4000 MB (current use 1013 MB)
+******** <class 'pyscf.fci.direct_spin1.FCISolver'> ********
+max. cycles = 200
+conv_tol = 1e-08
+davidson only = False
+linear dependence = 1e-12
+level shift = 0.001
+max iter space = 12
+max_memory 4000 MB
+nroots = 1
+pspace_size = 400
+spin = None
+Density matrix diagonal elements [2.         1.99999999 1.00000001 1.         1.        ]
+CASCI converged
+CASCI E = -92.4934982185658  E(CI) = -0.158581517108303  S^2 = 3.7500000
+E dmet-casci =  -383.5795783399423
+
+******** <class 'mydmet.pbc.dmet.AODMET'> ********
+low-level SCF = ROHF
+orth = lowdin
+threshold = 1e-10
+nimp = 26
+nenv = 79
+max_memory 4000 MB (current use 1027 MB)
+
+number of impurity orbitals = 26
+number of bath orbitals = 37
+number of embedded cluster orbitals = 63
+number of frozen core orbitals = 0
+number of frozen virtual orbitals = 42
+number of frozen orbitals = 42
+
+
+******** <class 'pyscf.scf.rohf.ROHF'> ********
+method = ROHF
+initial guess = minao
+damping factor = 0
+level_shift factor = 0.2
+DIIS = <class 'pyscf.scf.diis.CDIIS'>
+diis_start_cycle = 1
+diis_space = 8
+diis_damp = 0
+SCF conv_tol = 1e-08
+SCF conv_tol_grad = None
+SCF max_cycles = 100
+direct_scf = True
+direct_scf_tol = 1e-13
+chkfile to save SCF result = /gpfs/share/home/2501110357/scratch/tmp8aanatrw
+max_memory 4000 MB (current use 1065 MB)
+num. doubly occ = 34  num. singly occ = 3
+Set gradient conv threshold to 0.0001
+init E= -139.35421280264
+  HOMO = 0.695299910266439  LUMO = 0.98863675627467  gap/eV = 7.98210
+cycle= 1 E= -139.354212813002  delta_E= -1.04e-08  |g|= 5.91e-05  |ddm|= 0.000225
+  HOMO = 0.69530024641785  LUMO = 0.988636794096576  gap/eV = 7.98209
+cycle= 2 E= -139.354212823797  delta_E= -1.08e-08  |g|= 7.76e-05  |ddm|= 0.000293
+  HOMO = 0.695300119024354  LUMO = 0.988636780660263  gap/eV = 7.98210
+cycle= 3 E= -139.354212834594  delta_E= -1.08e-08  |g|= 6.81e-05  |ddm|= 0.000129
+  HOMO = 0.695300149979374  LUMO = 0.98863678206486  gap/eV = 7.98210
+cycle= 4 E= -139.354212803083  delta_E= 3.15e-08  |g|= 8.07e-05  |ddm|= 0.000447
+  HOMO = 0.695300239676893  LUMO = 0.988636784542581  gap/eV = 7.98209
+cycle= 5 E= -139.354212770052  delta_E= 3.3e-08  |g|= 8.02e-05  |ddm|= 0.000669
+  HOMO = 0.695300261761195  LUMO = 0.988636784271893  gap/eV = 7.98209
+cycle= 6 E= -139.354212757387  delta_E= 1.27e-08  |g|= 7.12e-05  |ddm|= 0.00044
+  HOMO = 0.695300169873104  LUMO = 0.988636775965575  gap/eV = 7.98210
+cycle= 7 E= -139.354212756766  delta_E= 6.21e-10  |g|= 4.44e-05  |ddm|= 0.000317
+  HOMO = 0.595300018832414  LUMO = 0.788636758279516  gap/eV = 5.26096
+Extra cycle  E= -139.354212705689  delta_E= 5.11e-08  |g|= 0.00019  |ddm|= 0.000606
+converged SCF energy = -139.354212705689
+
+E(es-mf) = -139.354212705689  E(core) = 0.00000000000000  E(nuc) = -244.225365476
+E = -383.579578182088  E - E(mf) = 9.6951624e-08
+E diff =  9.69516236182244e-08
+
+******** <class 'pyscf.mcscf.casci.CASCI'> ********
+CAS (5e+2e, 5o), ncore = 32, nvir = 26
+natorb = False
+canonicalization = True
+sorting_mo_energy = False
+max_memory 4000 MB (current use 1065 MB)
+******** <class 'pyscf.fci.direct_spin1.FCISolver'> ********
+max. cycles = 200
+conv_tol = 1e-08
+davidson only = False
+linear dependence = 1e-12
+level shift = 0.001
+max iter space = 12
+max_memory 4000 MB
+nroots = 1
+pspace_size = 400
+spin = None
+Density matrix diagonal elements [1.99999997 2.         1.         1.00000003 1.        ]
+CASCI converged
+CASCI E = -139.354212720242  E(CI) = 0.877632979490215  S^2 = 3.7500000
+E aodmet-casci =  -383.5795781966406
+end time: 2026-12-11 16:22:42
+elapsed: 00:00:21

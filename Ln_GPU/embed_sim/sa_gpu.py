@@ -9,7 +9,7 @@ from embed_sim.sacasscf_mixer import sacasscf_mixer as cpu_mixer
 def sacasscf_mixer(mf, ncas, nelec, statelis=None, weights=None, fix_spin_shift=0.5):
     import cupy as cp
     from gpu4pyscf.mcscf.casscf import _ERIS
-    from src.aimp_gpu import df_cas
+    from .cas_gpu import df_cas
 
     if not getattr(mf, 'with_df', None) or mf.only_dfj:
         raise ValueError('Supply a full DF reference with the original auxiliary basis')
@@ -23,7 +23,9 @@ def sacasscf_mixer(mf, ncas, nelec, statelis=None, weights=None, fix_spin_shift=
     # Generate identical factors on CPU, including high-l Ce auxiliary shells
     # that exceed the installed CUDA integral generator's angular momentum limit.
     import os
-    n = mf.mol.nao
+    n = mf.mo_coeff.shape[0]
+    if h.shape != (n, n) or (not mf.mol.nbas and mf.get_ovlp().shape != (n, n)):
+        raise ValueError("Inconsistent orbital, overlap and Hamiltonian dimensions")
     aux = mf.with_df.get_naoaux()
     unit = 8*n*n
     limit = int(os.getenv('AIMP_CAS_BATCH', '0')) or aux
@@ -41,63 +43,65 @@ def sacasscf_mixer(mf, ncas, nelec, statelis=None, weights=None, fix_spin_shift=
     from gpu4pyscf.lib.cupy_helper import unpack_tril
     from .packed_df import packed_blocks, release
 
-    def panels(batch, streaming):
-        total = 0
-        for packed in packed_blocks(mf.with_df, batch, cache_allowed=not streaming):
-            total += len(packed)
-            yield unpack_tril(packed)
-        if total != aux:
-            raise RuntimeError("Incomplete DF factors")
-
-    streaming = False
-
-    def contract(fn, work):
+    def contract(build, work):
+        """Retry a complete contraction with smaller auxiliary blocks on OOM."""
         nonlocal limit
-        per_row = work + 2*unit
-        batch = min(aux,limit,max(1,(available()-8*unit)//per_row))
-        nonlocal streaming
-        streaming = False
+        mem_per_aux = work + 2*unit
+        blksize = min(aux, limit, max(1, (available()-8*unit)//mem_per_aux))
+        incore = True
         while True:
             try:
-                return fn(batch)
-            except oom as exc:
-                if getattr(exc,'status',2) != 2:
+                return build(df_blocks(blksize, incore))
+            except oom as err:
+                if getattr(err, 'status', 2) != 2 or (blksize == 1 and not incore):
                     raise
-                if batch == 1 and streaming:
-                    raise
-            # Restart with fresh accumulators so a partial sum is never counted twice.
-            streaming = True
+            incore = False
             release(mf.with_df)
-            limit = batch = max(1,batch//2)
+            limit = blksize = max(1, blksize//2)
             cp.get_default_memory_pool().free_all_blocks()
-            print('CAS DF retry batch',batch,flush=True)
+            lib.logger.warn(mc, 'Retry CAS DF contraction with blksize = %d', blksize)
+
+    def df_blocks(blksize, incore):
+        naux = 0
+        for eri1 in packed_blocks(mf.with_df, blksize, cache_allowed=incore):
+            naux += len(eri1)
+            yield unpack_tril(eri1)
+        if naux != aux:
+            raise RuntimeError('Incomplete DF factors')
 
     def get_jk(mol, dm, *args, **kwargs):
-        d = cp.asarray(dm)
-        def build(batch):
-            j = cp.zeros_like(d, dtype=cp.result_type(d, cp.float64))
-            k = cp.zeros_like(j)
-            for panel in panels(batch, streaming):
-                b = panel.reshape(len(panel),-1)
-                x = panel.reshape(-1,n)
-                j += ((d.reshape(-1) @ b.T) @ b).reshape(d.shape)
-                k += x.T @ (d @ panel).reshape(x.shape)
-            return j, k
-        return contract(build, n*n*max(8,d.dtype.itemsize))
+        dm = cp.asarray(dm)
+
+        def build(blocks):
+            vj = cp.zeros_like(dm, dtype=cp.result_type(dm, cp.float64))
+            vk = cp.zeros_like(vj)
+            for lij in blocks:
+                eri1 = lij.reshape(len(lij), -1)
+                rho = dm.ravel() @ eri1.T
+                vj += (rho @ eri1).reshape(dm.shape)
+                lmat = lij.reshape(-1, n)
+                vk += lmat.T @ (dm @ lij).reshape(lmat.shape)
+            return vj, vk
+
+        return contract(build, n*n*max(8, dm.dtype.itemsize))
 
     def ao2mo(self, mo_coeff=None, hcore=None):
+        # Only (pa|bc) is needed. Transform the general index after summing over L.
         mo = self.mo_coeff if mo_coeff is None else mo_coeff
-        act = mo[:,self.ncore:self.ncore+self.ncas]
-        def build(batch):
-            ao_aaa = cp.zeros((n*ncas,ncas*ncas),dtype=cp.float64)
-            for panel in panels(batch, streaming):
-                p = panel @ act
-                q = act.T @ p
-                ao_aaa += p.reshape(len(panel),-1).T @ q.reshape(len(panel),-1)
-                del p, q
-            return (mo.T @ ao_aaa.reshape(n,-1)).reshape(mo.shape[1], ncas, ncas, ncas)
+        mo_cas = mo[:, self.ncore:self.ncore+ncas]
+
+        def build(blocks):
+            ia_bc = cp.zeros((n*ncas, ncas*ncas), dtype=cp.float64)
+            for lij in blocks:
+                lia = lij @ mo_cas
+                lab = mo_cas.T @ lia
+                ia_bc += lia.reshape(len(lij), -1).T @ lab.reshape(len(lij), -1)
+                del lia, lab
+            paaa = mo.T @ ia_bc.reshape(n, -1)
+            return paaa.reshape(mo.shape[1], ncas, ncas, ncas)
+
         paaa = contract(build, 16*(n*ncas+ncas*ncas))
-        return _ERIS(self,mo,paaa,hcore)
+        return _ERIS(self, mo, paaa, hcore)
 
     def casci(self, mo_coeff, ci0=None, eris=None, verbose=None, envs=None):
         energy, ci = self.fcisolver.kernel(
@@ -105,9 +109,9 @@ def sacasscf_mixer(mf, ncas, nelec, statelis=None, weights=None, fix_spin_shift=
             ci0=ci0, verbose=verbose, ecore=eris.ecore)
         return energy, energy-eris.ecore, ci
 
-    mc.casci = MethodType(casci,mc)
+    mc.casci = MethodType(casci, mc)
     mc.get_jk = get_jk
-    mc.ao2mo = MethodType(ao2mo,mc)
+    mc.ao2mo = MethodType(ao2mo, mc)
     # Preserve each spin penalty, all roots and the user's weight ordering.
     mc.fcisolver = ref.fcisolver
     return mc
@@ -121,6 +125,11 @@ def optimize(mf, mo, ncas, nelec, statelis=None, weights=None, **kwargs):
     gpu.conv_tol = options.get("conv_tol", 1e-10)
     gpu.conv_tol_grad = options.get("conv_tol_grad", 1e-6)
     gpu.max_cycle_macro = options.get("max_cycle_macro", 800)
+    if (getattr(mf, '_gpu_dmet', False) and np.sum(nelec) == 1
+            and len(gpu.fcisolver.weights) == ncas
+            and np.all(np.asarray(gpu.fcisolver.weights) == 1./ncas)):
+        from .dmet_gpu import optimize_one_electron
+        mo = optimize_one_electron(gpu, mo)
     gpu.kernel(cp.asarray(mo))
     if not gpu.converged:
         raise RuntimeError('GPU SA-CASSCF failed to converge')

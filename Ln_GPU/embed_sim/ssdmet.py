@@ -256,7 +256,7 @@ def make_es_int1e(mf_or_cas, fo_orb, es_orb):
 
 def make_es_int2e(mf, es_orb):
     if os.getenv("AIMP_DEVICE", "gpu") == "gpu" and mf.mol.nbas and not getattr(mf, "with_df", False):
-        from src.aimp_gpu import embedded_eri, use_pair_gpu
+        from .eri_gpu import embedded_eri, use_pair_gpu
         if use_pair_gpu(es_orb.shape[1]):
             return embedded_eri(mf.mol, es_orb)
     if getattr(mf, 'with_df', False):

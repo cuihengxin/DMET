@@ -1,28 +1,22 @@
 """Packed real DF factors shared by SCF and orbital optimization."""
 
 
+from threading import Lock
+
+_cache_lock = Lock()
+
+
 def release(df):
-    df.__dict__.pop("_aimp_packed", None)
+    with _cache_lock:
+        df.__dict__.pop("_aimp_packed", None)
 
 
-def packed_blocks(df, batch, cache_allowed=True):
-    import cupy as cp
-    import numpy as np
-
-    source = df._cderi
-    # Only cache in-memory objects. Files may be overwritten at the same path.
-    if not cache_allowed or not isinstance(source, np.ndarray) or source.ndim != 2 or source.dtype != np.float64:
-        release(df)
-        for block in df.loop(blksize=batch):
-            yield cp.asarray(block, order="C")
-        return
-
-    device = cp.cuda.runtime.getDevice()
-    cache = getattr(df, "_aimp_packed", None)
-    if cache is not None and (cache[0] is not source or cache[1] != device):
-        release(df)
-        cache = None
-    if cache is None:
+def _cached(df, source, device, cp):
+    with _cache_lock:
+        entries = df.__dict__.setdefault("_aimp_packed", {})
+        if device in entries and entries[device][0] is source:
+            return entries[device][1]
+        entries.pop(device, None)
         pool = cp.get_default_memory_pool()
         free, total = cp.cuda.runtime.memGetInfo()
         free += pool.free_bytes()
@@ -32,10 +26,27 @@ def packed_blocks(df, batch, cache_allowed=True):
             try:
                 data = cp.asarray(source, order="C")
                 cp.cuda.get_current_stream().synchronize()
-                cache = df._aimp_packed = (source, device, data)
+                entries[device] = (source, data)
+                return data
             except (cp.cuda.memory.OutOfMemoryError, cp.cuda.runtime.CUDARuntimeError) as exc:
                 if getattr(exc, "status", 2) != 2:
                     raise
-    data = source if cache is None else cache[2]
+        return source
+
+
+def packed_blocks(df, batch, cache_allowed=True):
+    import cupy as cp
+    import numpy as np
+
+    source = df._cderi
+    # Only cache in-memory objects. Files may be overwritten at the same path.
+    if not cache_allowed or not isinstance(source, np.ndarray) or source.ndim != 2 or source.dtype != np.float64:
+        if cache_allowed:
+            release(df)
+        for block in df.loop(blksize=batch):
+            yield cp.asarray(block, order="C")
+        return
+
+    data = _cached(df, source, cp.cuda.runtime.getDevice(), cp)
     for start in range(0, len(data), batch):
         yield cp.asarray(data[start:start+batch], order="C")
